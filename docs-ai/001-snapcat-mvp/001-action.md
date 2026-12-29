@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | **对应方案** | [000-plan.md](000-plan.md) |
-| **当前状态** | 阶段 3 全部合入（8/8 切片 + C1）；阶段 4 验收 4/6 通过（`TC1–TC4` 通过，`TC5/TC6` 待 macOS 屏幕录制 TCC 授权复测） |
+| **当前状态** | 已实现（阶段 3 全部 8 切片 + C1 合入；阶段 4 验收 **6/6 全部通过**） |
 | **分支** | `feat/snapcat-mvp` |
 | **更新日期** | 2026-12-29 |
 
@@ -37,8 +37,8 @@
 | `TC2` | `passed` | `swift test --filter AnnotationEngineTests\|ServicesTests`（15 + 13，退出码 0）：8 工具 Retina 合成、非对称 2× 方向性防翻转、打码 fail-closed、隔离剪贴板 PNG+TIFF 回读 |
 | `TC3` | `passed` | `swift test --filter RecordingPipelineTests`（13/13 + ASan）+ `ffprobe` 样本实测：`h264 640×360` + `aac 48000Hz 2ch`，含 0.4s 静默跳空、多次非整帧暂停重叠与无 layout 4 声道兼容 |
 | `TC4` | `passed`（Attempt 2） | 首轮独立黑盒 QA（`codex gpt-6.1-terra`）检出「录屏与音频」页顶部 `LiveRecordingPreviewView` 右侧溢出；经独立只读分诊与独立修复（`1f4af36`）重编 `SnapCat.app` 后，由异构黑盒 QA（`antigravity gemini-helium`）第 2 轮真机实测通过（舞台精确 `488×126pt`、规格标签/迷你控制条/空行光标/倒计时与双路电平切换联动正常，菜单栏无 Dock 图标）。证据存 `~/.local/state/devflow/evidence/snapcat-mvp/5b21ec4047f04f4f97e788ddb89f8f18/TC4/2/` |
-| `TC5` | `blocked`（环境权限） | 黑盒点击「开始截图」正确拦截并跳转至权限页提示未授权；新编译 `SnapCat.app` 尚未获 macOS 屏幕录制 TCC 授权，待用户于系统设置授权后复测真机全屏选区/标注/剪贴板/保存闭环 |
-| `TC6` | `blocked`（环境权限） | 黑盒点击「开始录屏」正确拦截并跳转至权限页提示未授权；待用户为 `SnapCat.app` 授予 macOS 屏幕录制 TCC 权限后复测真机录屏准备/双路音频/暂停继续/导出 MP4 防入镜闭环 |
+| `TC5` | `passed`（复测通过） | 独立黑盒 QA（`antigravity gemini-helium`）真机实测通过：`⌘⇧A` 唤起全屏冻结选区，框选 `600×380 pt`（2× `1200×760`），实测矩形、箭头、马赛克、序号 `①`/`②` 及 `⌘Z` 撤销续号连续性；确认 `✓` 后系统剪贴板真实读回 `public.png`（166,813 B）与 `public.tiff`（3,651,598 B）均为 `1200×760` 且零 HUD 混入；`↓` 调起 `NSSavePanel` 正常浮于冻结层上方并落盘合法 PNG（156,975 B）至 `~/Downloads/SnapCat/`。证据存 `~/.local/state/devflow/evidence/snapcat-mvp/5b21ec4047f04f4f97e788ddb89f8f18/TC5/3/` |
+| `TC6` | `passed`（复测通过） | 独立黑盒 QA（`antigravity gemini-helium`）真机实测通过：`⌘⇧R` 唤起准备层（AX 校验 `选区` 默认选中、`系统音频` 默认开、`麦克风` 默认关、输出目录 `~/Downloads/SnapCat`），框选 `720×440 pt` 开始录制；右下角 Live HUD（`340×48`、`sharing=0`）实测暂停 1.6s → 继续 1.8s → 停止并弹「录屏已保存」Toast；导出 `SnapCat_*.mp4`（3.0 MB）经 `ffprobe` 校验为 `h264 1440×880 60fps` + 单轨 `aac 48000Hz 2ch`（时长 `18.51s` 扣除暂停空洞），双帧抽样复核完全无悬浮条/选框入镜。证据存 `~/.local/state/devflow/evidence/snapcat-mvp/5b21ec4047f04f4f97e788ddb89f8f18/TC6/3/` |
 
 ## 与 000-plan.md 的实际偏差与 L1 适配
 
@@ -46,9 +46,9 @@
 - `RecordingEngine` 对全屏/区域录屏优先采用 `SCContentFilter` 应用级排除本进程（并保留窗口 ID 与 PID 双重过滤回退），确保录制启动后创建的悬浮控制条同样 100% 不入镜。
 - 无架构级或范围级偏差（严格未引入 `Out-of-Scope` 功能）。
 
-## 遗留问题与下一步解除条件
+## 遗留问题与后续可选打磨观察
 
-1. **`TC5` / `TC6` 真机捕获取证（环境阻塞）**：
-   - **解除条件**：在 macOS「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中为 `/Users/sim/code/SnapCat/.build/DerivedData/Build/Products/Debug/SnapCat.app` 开启开关（如需测试麦克风同步授权麦克风）后，立即复测 `TC5` 与 `TC6`，全部通过后可将 `000-plan.md` 升级为 `已实现`。
-2. **非阻塞视觉微调观察（记录供后续迭代）**：
-   - `LiveRecordingPreviewView` 在双音源开启（`H.264 · 60 fps · 系统音频 + 麦克风`）时，左上规格胶囊略微搭到居中示例代码窗的左上角红黄绿三点，可后续将代码窗微右移或将标签字号收紧 0.5–1pt。
+暂无阻塞性遗留问题（`TC1–TC6` 全部通过）。以下为真机验收顺手记录的非阻塞体验微调观察，可供后续迭代参考：
+1. **中文系统文字工具图标**：macOS 简体中文环境下 SF Symbol `textformat` 渲染为「格式」而非 `Aa`，可按需改用固定 `Aa` 字形。
+2. **微预览双路音源标签间距**：录屏设置页双路音源同开（`H.264 · 60 fps · 系统音频 + 麦克风`）时，左上规格胶囊略微搭到居中示例代码窗的左上三点。
+3. **截图放大镜显隐与马赛克纯水平笔触**：可按需在 `NSSavePanel` 弹出或进入标注绘制时自动隐藏光学放大镜，并复查马赛克工具 `dy == 0` 极扁矩形落笔阈值。

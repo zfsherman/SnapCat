@@ -17,4 +17,4 @@
 
 | 编号 | 条目 | 日期 | 摘要 |
 | --- | --- | --- | --- |
-| 001 | [001-snapcat-mvp](001-snapcat-mvp/000-plan.md)（[行动日志](001-snapcat-mvp/001-action.md)） | 2026-12-29 | SnapCat macOS 原生截图与带本地音频录屏工具 MVP（阶段 3 全合入，TC1–TC4 通过，待 TCC 授权复测 TC5/TC6） |
+| 001 | [001-snapcat-mvp](001-snapcat-mvp/000-plan.md)（[行动日志](001-snapcat-mvp/001-action.md)） | 2026-12-29 | SnapCat macOS 原生截图与带本地音频录屏工具 MVP（已实现，6/6 验收用例全通过） |

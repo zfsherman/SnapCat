@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 开发中（阶段 3 全合入；TC1–TC4 已通过，待 macOS TCC 授权复测 TC5/TC6） |
+| **状态** | 已实现 |
 | **锚定日期** | 2026-12-29 |
 | **主要 PR / Commit** | `feat/snapcat-mvp`：`c36bc68`..`1f4af36`（见 `001-action.md`） |
 | **关联文档** | `DESIGN.md`、`docs-ai/001-snapcat-mvp/ui/`、[001-action.md](001-action.md) |
