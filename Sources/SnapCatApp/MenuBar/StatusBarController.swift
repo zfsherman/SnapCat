@@ -16,6 +16,10 @@ public final class StatusBarController: NSObject {
         panel?.isVisible == true
     }
 
+    public var isPermissionsTabVisible: Bool {
+        isPopoverVisible && state.expandedTab == .permissions
+    }
+
     public var popoverScreenFrame: CGRect? {
         panel?.isVisible == true ? panel?.frame : nil
     }
@@ -303,6 +307,9 @@ public final class StatusBarController: NSObject {
                 self.state.previousTab = previous
                 self.state.expandedTab = newTab
                 self.state.measuredSettingsContentHeight = 0
+                if newTab == .permissions {
+                    self.actions.refreshPermissionsNow()
+                }
                 self.animateMorph(to: self.state.targetPopoverSize)
             },
             onRequestOpenSettings: { [weak self] tab in
@@ -311,6 +318,9 @@ public final class StatusBarController: NSObject {
                 self.state.previousTab = self.state.expandedTab ?? .general
                 self.state.expandedTab = tab
                 self.state.measuredSettingsContentHeight = 0
+                if tab == .permissions {
+                    self.actions.refreshPermissionsNow()
+                }
                 self.animateMorph(to: self.state.targetPopoverSize)
             }
         )

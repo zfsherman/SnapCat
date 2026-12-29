@@ -4,16 +4,30 @@ import SnapCatCore
 @main
 @MainActor
 final class SnapCatAppMain: NSObject, NSApplicationDelegate {
+    private static let sharedDelegate = SnapCatAppMain()
+    private var coordinator: AppCoordinator?
+
     static func main() {
         let app = NSApplication.shared
-        let delegate = SnapCatAppMain()
+        let delegate = sharedDelegate
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // S7 will wire AppCoordinator, StatusBarController, Hotkeys, Screenshot & Recording flows here.
-        _ = SnapCatStatusBarIcon.makeTemplateImage()
+        let coordinator = AppCoordinator()
+        self.coordinator = coordinator
+        coordinator.start()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        coordinator?.handleApplicationShouldTerminate() ?? .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.shutdown()
     }
 }
