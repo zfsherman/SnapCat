@@ -17,6 +17,12 @@ public enum WorkbenchTab: Int, CaseIterable, Hashable, Sendable {
     }
 }
 
+public enum ShortcutOnboardingOutcome: Equatable, Sendable {
+    case cancelled
+    case resumePending
+    case capture(CaptureKind)
+}
+
 /// Actions dispatched by UI surfaces (S4, S5, S6) up to AppCoordinator (S7).
 @MainActor
 public protocol SnapCatAppActions: AnyObject {
@@ -53,8 +59,9 @@ public protocol SnapCatAppActions: AnyObject {
     func requestPermission(_ kind: PermissionKind, sourceRowScreenRect: CGRect?)
     func relaunchAndContinuePermissionFlow()
     func dismissPermissionTracker()
+    func cancelPendingPermissionFlow()
     func refreshPermissionsNow()
-    func completeShortcutOnboarding(triggerCapture: CaptureKind?)
+    func completeShortcutOnboarding(_ outcome: ShortcutOnboardingOutcome)
 
     // App Lifecycle
     func requestQuit()
