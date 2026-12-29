@@ -38,9 +38,6 @@ public struct LiveRecordingPreviewView: View {
 
     public var body: some View {
         ZStack {
-            // Atmospheric dune backdrop matching DESIGN.md Light / Dark shots
-            stageBackdrop
-
             // Centered miniature code editor window (APIClient.swift)
             codeWindowMock
                 .offset(y: 4)
@@ -50,8 +47,8 @@ public struct LiveRecordingPreviewView: View {
             if settings.showCursorInRecording {
                 NativeArrowCursorImage()
                     .offset(
-                        x: settings.countdownEnabled ? 22 : -4,
-                        y: settings.countdownEnabled ? 12 : 4
+                        x: settings.countdownEnabled ? 32 : -4,
+                        y: 16
                     )
             }
 
@@ -111,8 +108,8 @@ public struct LiveRecordingPreviewView: View {
                 .padding(10)
             }
         }
-        .frame(height: 126)
-        .frame(maxWidth: .infinity)
+        .frame(width: 488, height: 126)
+        .background { stageBackdrop.clipped() }
         .clipShape(RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
