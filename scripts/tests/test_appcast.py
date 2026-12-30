@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/lib/appcast.py."""
+"""Unit and regression tests for scripts/lib/appcast.py and scripts/release.sh."""
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11,8 +14,16 @@ import unittest
 import xml.etree.ElementTree as ET
 
 SCRIPT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 APPCAST_SCRIPT = os.path.join(SCRIPT_DIR, "lib", "appcast.py")
+RELEASE_SCRIPT = os.path.join(SCRIPT_DIR, "release.sh")
 SPARKLE_NS = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+
+
+def make_ed_signature(seed: int) -> str:
+    """Return a deterministic valid-format 64-byte base64 Ed25519 signature."""
+    payload = bytes([(seed + idx) % 256 for idx in range(64)])
+    return base64.b64encode(payload).decode("ascii")
 
 
 def run_appcast(*args: str) -> subprocess.CompletedProcess[str]:
@@ -24,6 +35,21 @@ def run_appcast(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def load_appcast_module():
+    spec = importlib.util.spec_from_file_location("snapcat_appcast", APPCAST_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["snapcat_appcast"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def write_executable(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
 class AppcastTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory(prefix="snapcat-appcast-test-")
@@ -32,26 +58,31 @@ class AppcastTest(unittest.TestCase):
     def _path(self, name: str) -> str:
         return os.path.join(self.tmpdir.name, name)
 
-    def test_generate_new_and_verify_passes(self) -> None:
-        out = self._path("appcast.xml")
+    def _generate_valid(self, path: str, version: str = "1.0.1", build: str = "2", seed: int = 1) -> str:
+        sig = make_ed_signature(seed)
         res = run_appcast(
             "generate",
             "--output",
-            out,
+            path,
             "--version",
-            "1.0.1",
+            version,
             "--build",
-            "2",
+            build,
             "--url",
-            "https://github.com/zfsherman/SnapCat/releases/download/v1.0.1/SnapCat-1.0.1.zip",
+            f"https://github.com/zfsherman/SnapCat/releases/download/v{version}/SnapCat-{version}.zip",
             "--ed-signature",
-            "AbCdEf1234567890+/==",
+            sig,
             "--length",
             "1234567",
             "--notes",
             "常规优化与稳定性提升",
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
+        return sig
+
+    def test_generate_new_and_verify_passes(self) -> None:
+        out = self._path("appcast.xml")
+        sig = self._generate_valid(out)
         self.assertTrue(os.path.exists(out))
 
         verify_res = run_appcast("verify", out)
@@ -77,13 +108,13 @@ class AppcastTest(unittest.TestCase):
             enc.attrib.get("url"),
             "https://github.com/zfsherman/SnapCat/releases/download/v1.0.1/SnapCat-1.0.1.zip",
         )
-        self.assertEqual(enc.attrib.get(f"{SPARKLE_NS}edSignature"), "AbCdEf1234567890+/==")
+        self.assertEqual(enc.attrib.get(f"{SPARKLE_NS}edSignature"), sig)
         self.assertEqual(enc.attrib.get("length"), "1234567")
         self.assertEqual(enc.attrib.get("type"), "application/octet-stream")
 
     def test_merge_preserves_history_sorted_descending_by_build(self) -> None:
         out = self._path("appcast.xml")
-        for ver, build in [("1.0.0", "1"), ("1.2.0", "5"), ("1.1.0", "3")]:
+        for idx, (ver, build) in enumerate([("1.0.0", "1"), ("1.2.0", "5"), ("1.1.0", "3")]):
             res = run_appcast(
                 "generate",
                 "--input",
@@ -97,7 +128,7 @@ class AppcastTest(unittest.TestCase):
                 "--url",
                 f"https://example.com/SnapCat-{ver}.zip",
                 "--ed-signature",
-                f"SIG{build}==",
+                make_ed_signature(10 + idx),
                 "--length",
                 str(1000 + int(build)),
                 "--notes",
@@ -117,6 +148,8 @@ class AppcastTest(unittest.TestCase):
 
     def test_same_build_overwrites_idempotently(self) -> None:
         out = self._path("appcast.xml")
+        old_sig = make_ed_signature(1)
+        new_sig = make_ed_signature(2)
         res1 = run_appcast(
             "generate",
             "--output",
@@ -128,7 +161,7 @@ class AppcastTest(unittest.TestCase):
             "--url",
             "https://example.com/old.zip",
             "--ed-signature",
-            "OLDSIG==",
+            old_sig,
             "--length",
             "1000",
             "--notes",
@@ -149,7 +182,7 @@ class AppcastTest(unittest.TestCase):
             "--url",
             "https://example.com/new.zip",
             "--ed-signature",
-            "NEWSIG==",
+            new_sig,
             "--length",
             "2048",
             "--notes",
@@ -163,9 +196,72 @@ class AppcastTest(unittest.TestCase):
         enc = items[0].find("enclosure")
         assert enc is not None
         self.assertEqual(enc.attrib.get("url"), "https://example.com/new.zip")
-        self.assertEqual(enc.attrib.get(f"{SPARKLE_NS}edSignature"), "NEWSIG==")
+        self.assertEqual(enc.attrib.get(f"{SPARKLE_NS}edSignature"), new_sig)
         self.assertEqual(enc.attrib.get("length"), "2048")
         self.assertIn("新说明", items[0].findtext("description") or "")
+
+    def test_require_newer_than_existing_enforces_strict_increase(self) -> None:
+        out = self._path("appcast.xml")
+        self._generate_valid(out, version="1.2.0", build="5", seed=5)
+
+        for ver, build in [("1.2.0", "5"), ("1.1.0", "4")]:
+            with self.subTest(rejected_build=build):
+                res = run_appcast(
+                    "generate",
+                    "--input",
+                    out,
+                    "--output",
+                    out,
+                    "--require-newer-than-existing",
+                    "--version",
+                    ver,
+                    "--build",
+                    build,
+                    "--url",
+                    f"https://example.com/SnapCat-{ver}.zip",
+                    "--ed-signature",
+                    make_ed_signature(20 + int(build)),
+                    "--length",
+                    "4096",
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("严格大于", res.stderr)
+
+        ok = run_appcast(
+            "generate",
+            "--input",
+            out,
+            "--output",
+            out,
+            "--require-newer-than-existing",
+            "--version",
+            "1.2.1",
+            "--build",
+            "6",
+            "--url",
+            "https://example.com/SnapCat-1.2.1.zip",
+            "--ed-signature",
+            make_ed_signature(26),
+            "--length",
+            "4096",
+        )
+        self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+        self.assertEqual(run_appcast("verify", out).returncode, 0)
+
+    def test_escape_cdata_splits_end_markers(self) -> None:
+        mod = load_appcast_module()
+        cases = [
+            "a]]>b",
+            "start]]>mid]]>end",
+            "]]]]>",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                wrapped = mod._escape_cdata(raw)
+                xml_doc = f"<root>{wrapped}</root>"
+                parsed = ET.fromstring(xml_doc)
+                self.assertEqual(parsed.text, raw)
+                self.assertIn("]]]]><![CDATA[>", wrapped)
 
     def test_xml_special_chars_and_multiline_chinese_notes(self) -> None:
         out = self._path("appcast.xml")
@@ -187,7 +283,7 @@ class AppcastTest(unittest.TestCase):
             "--url",
             "https://example.com/SnapCat-1.1.0.zip?a=1&b=2",
             "--ed-signature",
-            "SAFE_SIG+1/2==",
+            make_ed_signature(42),
             "--length",
             "99999",
             "--notes",
@@ -212,7 +308,6 @@ class AppcastTest(unittest.TestCase):
         assert enc is not None
         self.assertEqual(enc.attrib.get("url"), "https://example.com/SnapCat-1.1.0.zip?a=1&b=2")
 
-        # Merging another release must preserve existing description cleanly without double-escaping.
         res2 = run_appcast(
             "generate",
             "--input",
@@ -226,7 +321,7 @@ class AppcastTest(unittest.TestCase):
             "--url",
             "https://example.com/SnapCat-1.1.1.zip",
             "--ed-signature",
-            "SIG11==",
+            make_ed_signature(43),
             "--length",
             "100001",
             "--notes",
@@ -239,39 +334,50 @@ class AppcastTest(unittest.TestCase):
         self.assertIn("&lt;截图&gt; &amp; &quot;录屏&quot; ]]&gt;", old_desc)
         self.assertNotIn("&amp;lt;", old_desc)
 
-    def test_verify_rejects_malformed_or_missing_fields(self) -> None:
+    def test_verify_rejects_malformed_signatures_and_missing_fields(self) -> None:
         base_out = self._path("valid.xml")
-        res = run_appcast(
-            "generate",
-            "--output",
-            base_out,
-            "--version",
-            "1.0.1",
-            "--build",
-            "2",
-            "--url",
-            "https://example.com/SnapCat-1.0.1.zip",
-            "--ed-signature",
-            "VALID_SIG==",
-            "--length",
-            "12345",
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        valid_sig = self._generate_valid(base_out, version="1.0.1", build="2", seed=7)
         with open(base_out, "r", encoding="utf-8") as fh:
             valid_xml = fh.read()
 
+        sig_32 = base64.b64encode(b"x" * 32).decode("ascii")
+        sig_63 = base64.b64encode(b"x" * 63).decode("ascii")
+        sig_65 = base64.b64encode(b"x" * 65).decode("ascii")
+
         cases = {
             "broken_xml": "<rss><channel><item>",
-            "empty_signature": valid_xml.replace('sparkle:edSignature="VALID_SIG=="', 'sparkle:edSignature=""'),
-            "missing_signature": valid_xml.replace('sparkle:edSignature="VALID_SIG==" ', ""),
-            "zero_length": valid_xml.replace('length="12345"', 'length="0"'),
-            "non_numeric_length": valid_xml.replace('length="12345"', 'length="abc"'),
+            "empty_signature": valid_xml.replace(
+                f'sparkle:edSignature="{valid_sig}"', 'sparkle:edSignature=""'
+            ),
+            "missing_signature": valid_xml.replace(f'sparkle:edSignature="{valid_sig}" ', ""),
+            "invalid_base64_signature": valid_xml.replace(
+                f'sparkle:edSignature="{valid_sig}"', 'sparkle:edSignature="not-base64!!!"'
+            ),
+            "short_32_byte_signature": valid_xml.replace(
+                f'sparkle:edSignature="{valid_sig}"', f'sparkle:edSignature="{sig_32}"'
+            ),
+            "short_63_byte_signature": valid_xml.replace(
+                f'sparkle:edSignature="{valid_sig}"', f'sparkle:edSignature="{sig_63}"'
+            ),
+            "long_65_byte_signature": valid_xml.replace(
+                f'sparkle:edSignature="{valid_sig}"', f'sparkle:edSignature="{sig_65}"'
+            ),
+            "zero_length": valid_xml.replace('length="1234567"', 'length="0"'),
+            "non_numeric_length": valid_xml.replace('length="1234567"', 'length="abc"'),
             "missing_version": valid_xml.replace("<sparkle:version>2</sparkle:version>", ""),
             "missing_short_version": valid_xml.replace(
                 "<sparkle:shortVersionString>1.0.1</sparkle:shortVersionString>", ""
             ),
+            "missing_min_system_version": valid_xml.replace(
+                "<sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>", ""
+            ),
+            "empty_min_system_version": valid_xml.replace(
+                "<sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>",
+                "<sparkle:minimumSystemVersion>   </sparkle:minimumSystemVersion>",
+            ),
             "bad_url": valid_xml.replace(
-                "https://example.com/SnapCat-1.0.1.zip", "ftp://example.com/SnapCat.zip"
+                "https://github.com/zfsherman/SnapCat/releases/download/v1.0.1/SnapCat-1.0.1.zip",
+                "ftp://example.com/SnapCat.zip",
             ),
             "no_items": (
                 '<?xml version="1.0" encoding="utf-8"?>'
@@ -287,6 +393,248 @@ class AppcastTest(unittest.TestCase):
                     fh.write(content)
                 ver = run_appcast("verify", bad)
                 self.assertNotEqual(ver.returncode, 0, msg=f"{name} 应当校验失败")
+
+    def test_verify_rejects_duplicate_and_out_of_order_builds(self) -> None:
+        sig1 = make_ed_signature(11)
+        sig2 = make_ed_signature(12)
+
+        def build_xml(build_a: int, ver_a: str, build_b: int, ver_b: str) -> str:
+            return f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>SnapCat</title>
+    <item>
+      <title>SnapCat {ver_a}</title>
+      <sparkle:version>{build_a}</sparkle:version>
+      <sparkle:shortVersionString>{ver_a}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 30 Dec 2026 12:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/a.zip" sparkle:edSignature="{sig1}" length="100" type="application/octet-stream" />
+    </item>
+    <item>
+      <title>SnapCat {ver_b}</title>
+      <sparkle:version>{build_b}</sparkle:version>
+      <sparkle:shortVersionString>{ver_b}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 30 Dec 2026 11:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/b.zip" sparkle:edSignature="{sig2}" length="200" type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>
+"""
+
+        dup_path = self._path("dup.xml")
+        with open(dup_path, "w", encoding="utf-8") as fh:
+            fh.write(build_xml(5, "1.2.0", 5, "1.2.0"))
+        self.assertNotEqual(run_appcast("verify", dup_path).returncode, 0)
+
+        asc_path = self._path("asc.xml")
+        with open(asc_path, "w", encoding="utf-8") as fh:
+            fh.write(build_xml(2, "1.0.1", 5, "1.2.0"))
+        self.assertNotEqual(run_appcast("verify", asc_path).returncode, 0)
+
+
+class ReleaseScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="snapcat-release-test-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.fake_bin = os.path.join(self.tmpdir.name, "bin")
+        self.fake_sparkle = os.path.join(self.tmpdir.name, "sparkle")
+        os.makedirs(self.fake_bin, exist_ok=True)
+        os.makedirs(self.fake_sparkle, exist_ok=True)
+
+        pubkey = subprocess.check_output(
+            [
+                "/usr/libexec/PlistBuddy",
+                "-c",
+                "Print :SUPublicEDKey",
+                os.path.join(REPO_ROOT, "Resources", "Info.plist"),
+            ],
+            text=True,
+        ).strip()
+
+        write_executable(
+            os.path.join(self.fake_sparkle, "generate_keys"),
+            f"#!/usr/bin/env bash\necho '{pubkey}'\n",
+        )
+        write_executable(
+            os.path.join(self.fake_sparkle, "sign_update"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        )
+        for tool in ("codesign", "ditto", "xcodebuild"):
+            write_executable(
+                os.path.join(self.fake_bin, tool),
+                f"#!/usr/bin/env bash\necho 'SENTINEL_{tool.upper()}_CALLED' >&2\nexit 99\n",
+            )
+        write_executable(
+            os.path.join(self.fake_bin, "xcodegen"),
+            "#!/usr/bin/env bash\necho 'SENTINEL_XCODEGEN_CALLED' >&2\nexit 98\n",
+        )
+
+    def _run_release(self, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
+        env["SPARKLE_BIN_DIR"] = self.fake_sparkle
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", RELEASE_SCRIPT, *args],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _write_fake_gh(self, script: str) -> None:
+        write_executable(os.path.join(self.fake_bin, "gh"), script)
+
+    def _write_fake_curl(self, script: str) -> None:
+        write_executable(os.path.join(self.fake_bin, "curl"), script)
+
+    def _make_valid_appcast_file(self, name: str = "live.xml", build: str = "5") -> str:
+        path = os.path.join(self.tmpdir.name, name)
+        res = run_appcast(
+            "generate",
+            "--output",
+            path,
+            "--version",
+            "1.2.0",
+            "--build",
+            build,
+            "--url",
+            "https://github.com/zfsherman/SnapCat/releases/download/v1.2.0/SnapCat-1.2.0.zip",
+            "--ed-signature",
+            make_ed_signature(88),
+            "--length",
+            "123456",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        return path
+
+    def test_option_parser_rejects_swallowed_flags(self) -> None:
+        cases = [
+            ["--version", "1.0.1", "--notes", "--dry-run"],
+            ["--version", "--skip-notarize"],
+            ["--version", "1.0.1", "--build", "--dry-run"],
+            ["--version", "1.0.1", "--notes-file", "--dry-run"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                res = self._run_release(args)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("缺少参数值", res.stderr)
+
+    def test_formal_release_blocks_when_gh_release_list_fails(self) -> None:
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") exit 1 ;;
+esac
+exit 1
+"""
+        )
+        res = self._run_release(["--version", "1.3.0", "--build", "6", "--skip-notarize"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Release 列表", res.stderr)
+        self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
+
+    def test_formal_release_blocks_on_live_appcast_fetch_errors(self) -> None:
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[{"tagName":"v1.2.0"}]'; exit 0 ;;
+esac
+exit 1
+"""
+        )
+        scenarios = [
+            ("curl_timeout", "#!/usr/bin/env bash\nexit 28\n", "curl 退出码 28"),
+            (
+                "http_500",
+                "#!/usr/bin/env bash\nout=''\nwhile [[ $# -gt 0 ]]; do [[ $1 == '-o' ]] && out=$2 && shift 2 || shift; done\n: > \"$out\"\nprintf '500'\n",
+                "HTTP 500",
+            ),
+            (
+                "http_404_when_release_exists",
+                "#!/usr/bin/env bash\nout=''\nwhile [[ $# -gt 0 ]]; do [[ $1 == '-o' ]] && out=$2 && shift 2 || shift; done\n: > \"$out\"\nprintf '404'\n",
+                "HTTP 404",
+            ),
+            (
+                "corrupt_xml_http_200",
+                "#!/usr/bin/env bash\nout=''\nwhile [[ $# -gt 0 ]]; do [[ $1 == '-o' ]] && out=$2 && shift 2 || shift; done\nprintf '<broken>' > \"$out\"\nprintf '200'\n",
+                "未通过严格校验",
+            ),
+        ]
+        for name, curl_script, expected_msg in scenarios:
+            with self.subTest(scenario=name):
+                self._write_fake_curl(curl_script)
+                res = self._run_release(["--version", "1.3.0", "--build", "6", "--skip-notarize"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected_msg, res.stderr)
+                self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
+
+    def test_formal_release_blocks_non_increasing_build_against_live_appcast(self) -> None:
+        live_path = self._make_valid_appcast_file(build="5")
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[{"tagName":"v1.2.0"}]'; exit 0 ;;
+esac
+exit 1
+"""
+        )
+        self._write_fake_curl(
+            f"""#!/usr/bin/env bash
+out=''
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+cp "{live_path}" "$out"
+printf '200'
+"""
+        )
+        res = self._run_release(["--version", "1.3.0", "--build", "5", "--skip-notarize"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("严格大于", res.stderr)
+        self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
+
+    def test_formal_release_allows_first_release_when_no_published_releases(self) -> None:
+        project_yml = os.path.join(REPO_ROOT, "project.yml")
+        with open(project_yml, "rb") as fh:
+            original_project_yml = fh.read()
+        def restore_project_yml() -> None:
+            with open(project_yml, "wb") as out:
+                out.write(original_project_yml)
+
+        self.addCleanup(restore_project_yml)
+
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[]'; exit 0 ;;
+esac
+exit 1
+"""
+        )
+        # Reaches build step (sentinel 98) instead of blocking on missing appcast.
+        res = self._run_release(["--version", "1.0.0", "--build", "1", "--skip-notarize"])
+        self.assertEqual(res.returncode, 98, msg=res.stderr)
+        self.assertIn("尚无已发布 Release", res.stdout)
+        self.assertIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
 
 
 if __name__ == "__main__":

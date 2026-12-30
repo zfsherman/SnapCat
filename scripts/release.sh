@@ -66,30 +66,46 @@ require_cmd() {
   command -v "$cmd" >/dev/null 2>&1 || die "缺少必需命令: $cmd"
 }
 
+require_option_value() {
+  local opt="$1"
+  if [[ $# -lt 2 ]]; then
+    die "${opt} 缺少参数值"
+  fi
+  local val="$2"
+  if [[ -z "$val" ]]; then
+    die "${opt} 参数值不能为空"
+  fi
+  case "$val" in
+    -h|--*)
+      die "${opt} 缺少参数值（检测到疑似选项: ${val}）"
+      ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      [[ $# -ge 2 ]] || die "--version 需要参数"
+      require_option_value "$@"
       VERSION="$2"
       shift 2
       ;;
     --build)
-      [[ $# -ge 2 ]] || die "--build 需要参数"
+      require_option_value "$@"
       BUILD="$2"
       shift 2
       ;;
     --notes)
-      [[ $# -ge 2 ]] || die "--notes 需要参数"
+      require_option_value "$@"
       NOTES="$2"
       shift 2
       ;;
     --notes-file)
-      [[ $# -ge 2 ]] || die "--notes-file 需要参数"
+      require_option_value "$@"
       NOTES_FILE="$2"
       shift 2
       ;;
     --notary-profile)
-      [[ $# -ge 2 ]] || die "--notary-profile 需要参数"
+      require_option_value "$@"
       NOTARY_PROFILE="$2"
       shift 2
       ;;
@@ -102,22 +118,22 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --sparkle-account)
-      [[ $# -ge 2 ]] || die "--sparkle-account 需要参数"
+      require_option_value "$@"
       SPARKLE_ACCOUNT="$2"
       shift 2
       ;;
     --output-dir)
-      [[ $# -ge 2 ]] || die "--output-dir 需要参数"
+      require_option_value "$@"
       OUTPUT_DIR="$2"
       shift 2
       ;;
     --repo)
-      [[ $# -ge 2 ]] || die "--repo 需要参数"
+      require_option_value "$@"
       REPO="$2"
       shift 2
       ;;
     --download-url)
-      [[ $# -ge 2 ]] || die "--download-url 需要参数"
+      require_option_value "$@"
       DOWNLOAD_URL="$2"
       shift 2
       ;;
@@ -244,6 +260,86 @@ log "EdDSA 公钥校验通过（account=${SPARKLE_ACCOUNT}）"
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/snapcat-release.XXXXXX")"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
+# 预检并拉取线上既有 appcast.xml（正式发布遇非首次拉取/解析失败立即阻断，防丢失历史）
+EXISTING_APPCAST="$WORK_TMP/existing-appcast.xml"
+APPCAST_INPUT_ARGS=()
+LATEST_APPCAST_URL="https://github.com/${REPO}/releases/latest/download/appcast.xml"
+
+read_max_build() {
+  python3 -c '
+import sys, xml.etree.ElementTree as ET
+sp = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+root = ET.parse(sys.argv[1]).getroot()
+builds = []
+for item in root.findall("./channel/item"):
+    raw = (item.findtext(f"{sp}version") or "").strip()
+    if not raw:
+        enc = item.find("enclosure")
+        if enc is not None:
+            raw = enc.attrib.get(f"{sp}version", "").strip()
+    if raw:
+        builds.append(int(raw))
+if not builds:
+    sys.exit("未找到任何 sparkle:version")
+print(max(builds))
+' "$1"
+}
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  if ! RELEASE_LIST_JSON="$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName)"; then
+    die "无法查询 ${REPO} 的 Release 列表，已中止正式发布以防覆盖历史 appcast.xml"
+  fi
+  HAS_PUBLISHED_RELEASE="$(python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+if not isinstance(data, list):
+    sys.exit("gh release list 返回非列表 JSON")
+print("1" if len(data) > 0 else "0")
+' "$RELEASE_LIST_JSON")" || die "解析 ${REPO} Release 列表失败，已中止正式发布以防覆盖历史 appcast.xml"
+
+  if [[ "$HAS_PUBLISHED_RELEASE" -eq 0 ]]; then
+    log "确认仓库 ${REPO} 尚无已发布 Release，将从空历史新建 appcast.xml"
+  else
+    CURL_RC=0
+    HTTP_CODE="$(curl -sS -L --max-time 15 -o "$EXISTING_APPCAST" -w '%{http_code}' "$LATEST_APPCAST_URL")" || CURL_RC=$?
+    if [[ "$CURL_RC" -ne 0 ]]; then
+      die "拉取线上 appcast.xml 失败（curl 退出码 ${CURL_RC}），已中止正式发布以防丢失历史版本"
+    fi
+    if [[ "$HTTP_CODE" != "200" ]]; then
+      die "仓库 ${REPO} 已有已发布 Release，但拉取线上 appcast.xml 返回 HTTP ${HTTP_CODE}，已中止正式发布以防丢失历史版本"
+    fi
+    if ! python3 "$SCRIPT_DIR/lib/appcast.py" verify "$EXISTING_APPCAST"; then
+      die "线上 appcast.xml 未通过严格校验，已中止正式发布以防覆盖损坏历史"
+    fi
+    MAX_EXISTING_BUILD="$(read_max_build "$EXISTING_APPCAST")" \
+      || die "无法解析线上 appcast.xml 最高 sparkle:version，已中止正式发布"
+    if [[ "$BUILD" -le "$MAX_EXISTING_BUILD" ]]; then
+      die "正式发布要求新 build (${BUILD}) 严格大于线上最高 sparkle:version (${MAX_EXISTING_BUILD})"
+    fi
+    log "已拉取并校验线上 appcast.xml（最高 build=${MAX_EXISTING_BUILD}），将合并历史版本"
+    APPCAST_INPUT_ARGS=(--input "$EXISTING_APPCAST")
+  fi
+else
+  CURL_RC=0
+  HTTP_CODE="$(curl -sS -L --max-time 15 -o "$EXISTING_APPCAST" -w '%{http_code}' "$LATEST_APPCAST_URL" 2>/dev/null)" || CURL_RC=$?
+  if [[ "$CURL_RC" -eq 0 && "$HTTP_CODE" == "200" ]]; then
+    if python3 "$SCRIPT_DIR/lib/appcast.py" verify "$EXISTING_APPCAST" >/dev/null 2>&1; then
+      MAX_EXISTING_BUILD="$(read_max_build "$EXISTING_APPCAST" || echo "")"
+      log "dry-run: 已拉取并校验既有线上 appcast.xml，将合并历史版本"
+      if [[ -n "$MAX_EXISTING_BUILD" && "$BUILD" -le "$MAX_EXISTING_BUILD" ]]; then
+        log "WARNING: dry-run 新 build (${BUILD}) 未严格大于线上最高 sparkle:version (${MAX_EXISTING_BUILD})（正式发布会被阻断）"
+      fi
+      APPCAST_INPUT_ARGS=(--input "$EXISTING_APPCAST")
+    else
+      log "WARNING: dry-run 拉取到的线上 appcast.xml 未通过校验，将从空新建用于本地演练（正式发布会被阻断）"
+    fi
+  elif [[ "$CURL_RC" -eq 0 && "$HTTP_CODE" == "404" ]]; then
+    log "dry-run: 线上暂无 latest appcast.xml (HTTP 404)，将从空新建"
+  else
+    log "WARNING: dry-run 无法拉取线上 appcast.xml（curl=${CURL_RC}, http=${HTTP_CODE:-N/A}），将从空新建用于本地演练（正式发布会被阻断）"
+  fi
+fi
+
 # 2. 版本号处理
 log "步骤 2/6: 版本号处理 (${VERSION} / build ${BUILD}, dry-run=${DRY_RUN})"
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -347,25 +443,20 @@ if [[ "$ZIP_LENGTH" != "$ACTUAL_ZIP_SIZE" ]]; then
   die "sign_update 返回的 length ($ZIP_LENGTH) 与实际 zip 大小 ($ACTUAL_ZIP_SIZE) 不一致"
 fi
 
-EXISTING_APPCAST="$WORK_TMP/existing-appcast.xml"
-APPCAST_INPUT_ARGS=()
-LATEST_APPCAST_URL="https://github.com/${REPO}/releases/latest/download/appcast.xml"
-if curl -fsSL --max-time 15 "$LATEST_APPCAST_URL" -o "$EXISTING_APPCAST" 2>/dev/null; then
-  if python3 "$SCRIPT_DIR/lib/appcast.py" verify "$EXISTING_APPCAST" >/dev/null 2>&1; then
-    log "已拉取并校验既有线上 appcast.xml，将合并历史版本"
-    APPCAST_INPUT_ARGS=(--input "$EXISTING_APPCAST")
-  else
-    log "拉取到的线上 appcast.xml 未通过校验，改为从空新建"
-  fi
-else
-  log "未能拉取线上 appcast.xml（首次发版或离线），改为从空新建"
-fi
+log "复验最终 ZIP EdDSA 签名..."
+"$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" --verify "$ZIP_PATH" "$ED_SIGNATURE"
 
 NOTES_TMP="$WORK_TMP/notes.txt"
 printf '%s' "$NOTES" > "$NOTES_TMP"
 
+APPCAST_EXTRA_ARGS=()
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  APPCAST_EXTRA_ARGS+=(--require-newer-than-existing)
+fi
+
 python3 "$SCRIPT_DIR/lib/appcast.py" generate \
   ${APPCAST_INPUT_ARGS[@]+"${APPCAST_INPUT_ARGS[@]}"} \
+  ${APPCAST_EXTRA_ARGS[@]+"${APPCAST_EXTRA_ARGS[@]}"} \
   --output "$APPCAST_PATH" \
   --version "$VERSION" \
   --build "$BUILD" \

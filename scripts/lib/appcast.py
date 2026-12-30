@@ -7,6 +7,8 @@ Uses only the Python 3 standard library.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import dataclasses
 import datetime
 import email.utils
@@ -93,6 +95,14 @@ def _validate_signature(raw: str) -> str:
         raise AppcastError("sparkle:edSignature 不能为空")
     if any(ch.isspace() for ch in sig):
         raise AppcastError("sparkle:edSignature 不得包含空白字符")
+    try:
+        decoded = base64.b64decode(sig, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise AppcastError(f"sparkle:edSignature 不是合法 Base64: {exc}") from exc
+    if len(decoded) != 64:
+        raise AppcastError(
+            f"sparkle:edSignature 解码后长度必须为 64 字节（Ed25519），实际为 {len(decoded)} 字节"
+        )
     return sig
 
 
@@ -220,10 +230,9 @@ def parse_appcast_xml(xml_text: str) -> tuple[dict[str, str], list[AppcastItem]]
             raise AppcastError(f"第 {index} 个 <item> 缺少 sparkle:shortVersionString")
         short_version = _validate_short_version(raw_short)
 
-        min_sys = (
-            _item_attr_or_child(item_elem, enclosure, "minimumSystemVersion")
-            or DEFAULT_MIN_SYSTEM_VERSION
-        )
+        min_sys = _item_attr_or_child(item_elem, enclosure, "minimumSystemVersion")
+        if not min_sys:
+            raise AppcastError(f"第 {index} 个 <item> 缺少 sparkle:minimumSystemVersion")
         title = _child_text(item_elem, "title") or f"SnapCat {short_version}"
         pub_date = _validate_pub_date(_child_text(item_elem, "pubDate"))
         url = _validate_url(enclosure.attrib.get("url", ""))
@@ -403,6 +412,13 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 meta["description"] = existing_meta["description"]
             meta["language"] = existing_meta["language"]
 
+    if existing_items and args.require_newer_than_existing:
+        max_existing_build = max(item.build for item in existing_items)
+        if build <= max_existing_build:
+            raise AppcastError(
+                f"新 build ({build}) 必须严格大于既有 appcast 最高 sparkle:version ({max_existing_build})"
+            )
+
     new_item = AppcastItem(
         title=args.title or f"SnapCat {short_version}",
         build=build,
@@ -466,6 +482,11 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--feed-title", default=DEFAULT_FEED_TITLE, help="channel 标题")
     gen.add_argument("--feed-link", default=DEFAULT_FEED_LINK, help="channel 链接")
     gen.add_argument("--feed-description", default=DEFAULT_FEED_DESCRIPTION, help="channel 描述")
+    gen.add_argument(
+        "--require-newer-than-existing",
+        action="store_true",
+        help="要求新 build 严格大于既有 appcast 中最高的 sparkle:version（正式发布开启）",
+    )
     gen.set_defaults(func=_cmd_generate)
 
     ver = subparsers.add_parser("verify", help="强校验 appcast.xml 合法性与必填属性")
