@@ -18,3 +18,4 @@
 | 编号 | 条目 | 日期 | 摘要 |
 | --- | --- | --- | --- |
 | 001 | [001-snapcat-mvp](001-snapcat-mvp/000-plan.md)（[行动日志](001-snapcat-mvp/001-action.md)） | 2026-12-29 | SnapCat macOS 原生截图与带本地音频录屏工具 MVP（已实现，6/6 验收用例全通过） |
+| 002 | [002-app-updater](002-app-updater/000-plan.md) | 2026-12-30 | 静默后台下载与极简菜单栏单按钮一键重启更新（Sparkle 2）及本地发版脚本（规划中） |
