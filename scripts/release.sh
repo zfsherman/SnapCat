@@ -49,16 +49,23 @@ usage() {
   --no-bump-project-yml     不回写 project.yml（仅通过 xcodebuild 覆盖版本号，适合 CI 构建）
   --output-dir <dir>        产物输出目录（默认: .build/release/<version>）
   --repo <owner/name>       GitHub 仓库（默认: zfsherman/SnapCat）
-  --download-url <url>      自定义 appcast enclosure 下载地址
-                            （默认: https://github.com/<repo>/releases/download/v<version>/SnapCat-<version>.zip）
+  --download-url <url>      自定义 appcast enclosure 下载地址模板（支持 {arch} 占位符，
+                            默认: https://github.com/<repo>/releases/download/v<version>/SnapCat-<version>-{arch}.zip）
   -h, --help                显示本帮助信息
+
+产物说明（每次发版自动产出 Apple Silicon 与 Intel 双架构独立安装包）:
+  - SnapCat-<version>-arm64.dmg   （Apple Silicon 手动安装包）
+  - SnapCat-<version>-x86_64.dmg  （Intel 手动安装包）
+  - SnapCat-<version>-arm64.zip   （Apple Silicon Sparkle 自动更新包）
+  - SnapCat-<version>-x86_64.zip  （Intel Sparkle 自动更新包）
+  - appcast.xml                   （双架构 Sparkle 更新源）
 
 示例:
   # 本地演练（零脏工作区）
-  ./scripts/release.sh --version 1.0.1 --build 2 --notes "自动化发版演练" --skip-notarize --dry-run
+  ./scripts/release.sh --version 1.0.0 --build 1 --notes "自动化发版演练" --skip-notarize --dry-run
 
   # 正式发版（含公证）
-  SNAPCAT_NOTARY_PROFILE=snapcat-notary ./scripts/release.sh --version 1.0.1 --notes-file NOTES.md
+  SNAPCAT_NOTARY_PROFILE=snapcat-notary ./scripts/release.sh --version 1.0.0 --notes-file NOTES.md
 EOF
 }
 
@@ -220,8 +227,19 @@ elif [[ "$OUTPUT_DIR" != /* ]]; then
 fi
 
 if [[ -z "$DOWNLOAD_URL" ]]; then
-  DOWNLOAD_URL="https://github.com/${REPO}/releases/download/v${VERSION}/SnapCat-${VERSION}.zip"
+  DOWNLOAD_URL="https://github.com/${REPO}/releases/download/v${VERSION}/SnapCat-${VERSION}-{arch}.zip"
 fi
+
+resolve_arch_download_url() {
+  local arch="$1"
+  if [[ "$DOWNLOAD_URL" == *"{arch}"* ]]; then
+    printf '%s' "${DOWNLOAD_URL//\{arch\}/$arch}"
+  elif [[ "$DOWNLOAD_URL" == *.zip ]]; then
+    printf '%s' "${DOWNLOAD_URL%.zip}-${arch}.zip"
+  else
+    printf '%s' "${DOWNLOAD_URL}-${arch}"
+  fi
+}
 
 if [[ "$SKIP_NOTARIZE" -eq 0 && -z "$NOTARY_PROFILE" ]]; then
   die "未提供公证凭证：请传入 --notary-profile <name>、设置环境变量 SNAPCAT_NOTARY_PROFILE，或显式传入 --skip-notarize。
@@ -231,7 +249,7 @@ fi
 
 # 1. 工具与密钥预检
 log "步骤 1/6: 工具与密钥预检"
-for cmd in xcodegen xcodebuild codesign ditto python3 curl tar shasum; do
+for cmd in xcodegen xcodebuild codesign ditto hdiutil lipo python3 curl tar shasum; do
   require_cmd "$cmd"
 done
 [[ -x /usr/libexec/PlistBuddy ]] || die "缺少 /usr/libexec/PlistBuddy"
@@ -441,69 +459,238 @@ else
   log "dry-run 模式：不修改 project.yml，改用 xcodebuild 命令行覆盖版本号"
 fi
 
-# 3. Release 构建与签名核验
-log "步骤 3/6: 生成工程并执行 Release 构建"
-DERIVED_DATA_PATH="$REPO_ROOT/.build/ReleaseDerivedData"
+# 3. 双架构（arm64 / x86_64）独立 Release 构建、签名、DMG/ZIP 归档与公证
+log "步骤 3/6: 生成工程并分别构建 arm64（Apple Silicon）与 x86_64（Intel）Release 产物"
 xcodegen generate --spec "$REPO_ROOT/project.yml" --project "$REPO_ROOT"
-xcodebuild \
-  -project "$REPO_ROOT/SnapCat.xcodeproj" \
-  -scheme SnapCat \
-  -configuration Release \
-  -derivedDataPath "$DERIVED_DATA_PATH" \
-  MARKETING_VERSION="$VERSION" \
-  CURRENT_PROJECT_VERSION="$BUILD" \
-  build
 
-APP_PATH="$DERIVED_DATA_PATH/Build/Products/Release/SnapCat.app"
-[[ -d "$APP_PATH" ]] || die "未找到构建产物: $APP_PATH"
-[[ -d "$APP_PATH/Contents/Frameworks/Sparkle.framework" ]] \
-  || die "产物缺少内嵌 Sparkle.framework: $APP_PATH/Contents/Frameworks/Sparkle.framework"
-
-BUILT_PLIST="$APP_PATH/Contents/Info.plist"
-BUILT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$BUILT_PLIST")"
-BUILT_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$BUILT_PLIST")"
-BUILT_PUBKEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$BUILT_PLIST")"
-
-[[ "$BUILT_VERSION" == "$VERSION" ]] || die "产物 CFBundleShortVersionString 不一致: $BUILT_VERSION != $VERSION"
-[[ "$BUILT_BUILD" == "$BUILD" ]] || die "产物 CFBundleVersion 不一致: $BUILT_BUILD != $BUILD"
-[[ "$BUILT_PUBKEY" == "$EXPECTED_PUBKEY" ]] || die "产物 SUPublicEDKey 不一致"
-
-log "执行 codesign --verify --deep --strict --verbose=2"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-
-# 4. 归档与公证
-log "步骤 4/6: 归档与公证"
 mkdir -p "$OUTPUT_DIR"
-ZIP_PATH="$OUTPUT_DIR/SnapCat-${VERSION}.zip"
 APPCAST_PATH="$OUTPUT_DIR/appcast.xml"
-rm -f "$ZIP_PATH" "$APPCAST_PATH"
+rm -f "$APPCAST_PATH"
 
-ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+DMG_VOLICON_PATH="$WORK_TMP/SnapCat-Volume.icns"
+build_dmg_volume_icns() {
+  local src_iconset="$REPO_ROOT/Resources/Assets.xcassets/AppIcon.appiconset"
+  local tmp_iconset="$WORK_TMP/SnapCat.iconset"
+  if [[ ! -d "$src_iconset" ]] || ! command -v iconutil >/dev/null 2>&1; then
+    DMG_VOLICON_PATH=""
+    return 0
+  fi
+  rm -rf "$tmp_iconset"
+  mkdir -p "$tmp_iconset"
+  cp "$src_iconset/icon_16x16.png"     "$tmp_iconset/icon_16x16.png"
+  cp "$src_iconset/icon_32x32.png"     "$tmp_iconset/icon_16x16@2x.png"
+  cp "$src_iconset/icon_32x32.png"     "$tmp_iconset/icon_32x32.png"
+  cp "$src_iconset/icon_64x64.png"     "$tmp_iconset/icon_32x32@2x.png"
+  cp "$src_iconset/icon_128x128.png"   "$tmp_iconset/icon_128x128.png"
+  cp "$src_iconset/icon_256x256.png"   "$tmp_iconset/icon_128x128@2x.png"
+  cp "$src_iconset/icon_256x256.png"   "$tmp_iconset/icon_256x256.png"
+  cp "$src_iconset/icon_512x512.png"   "$tmp_iconset/icon_256x256@2x.png"
+  cp "$src_iconset/icon_512x512.png"   "$tmp_iconset/icon_512x512.png"
+  cp "$src_iconset/icon_1024x1024.png" "$tmp_iconset/icon_512x512@2x.png"
+  iconutil -c icns "$tmp_iconset" -o "$DMG_VOLICON_PATH"
+  rm -rf "$tmp_iconset"
+}
+build_dmg_volume_icns
 
 NOTARIZED_STATUS="skipped"
 if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
-  log "提交 Apple 公证 (profile=${NOTARY_PROFILE})..."
-  NOTARY_EXTRA_ARGS=()
-  if [[ -n "$NOTARY_KEYCHAIN" ]]; then
-    NOTARY_EXTRA_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
-  fi
-  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" ${NOTARY_EXTRA_ARGS[@]+"${NOTARY_EXTRA_ARGS[@]}"} --wait
-  log "执行 stapler staple..."
-  xcrun stapler staple "$APP_PATH"
-  rm -f "$ZIP_PATH"
-  ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
-  codesign --verify --deep --strict "$APP_PATH"
   NOTARIZED_STATUS="notarized+stapled"
-else
-  log "已显式跳过公证 (--skip-notarize)"
 fi
 
-# 5. EdDSA 签名与 appcast.xml 生成
-log "步骤 5/6: EdDSA 签名与 appcast.xml 生成"
-SIGN_OUTPUT="$("$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" "$ZIP_PATH")"
-log "sign_update 输出: $SIGN_OUTPUT"
+ARM64_APP_PATH=""
+ARM64_DMG_PATH=""
+ARM64_DMG_LENGTH=""
+ARM64_DMG_SHA256=""
+ARM64_ZIP_PATH=""
+ARM64_ZIP_LENGTH=""
+ARM64_ZIP_SHA256=""
+ARM64_ED_SIGNATURE=""
+ARM64_DOWNLOAD_URL=""
 
-read -r ED_SIGNATURE ZIP_LENGTH < <(python3 -c '
+X86_64_APP_PATH=""
+X86_64_DMG_PATH=""
+X86_64_DMG_LENGTH=""
+X86_64_DMG_SHA256=""
+X86_64_ZIP_PATH=""
+X86_64_ZIP_LENGTH=""
+X86_64_ZIP_SHA256=""
+X86_64_ED_SIGNATURE=""
+X86_64_DOWNLOAD_URL=""
+
+build_and_package_arch() {
+  local arch="$1"
+  local derived_data_path="$REPO_ROOT/.build/ReleaseDerivedData-${arch}"
+  local app_path="$derived_data_path/Build/Products/Release/SnapCat.app"
+  local zip_path="$OUTPUT_DIR/SnapCat-${VERSION}-${arch}.zip"
+  local dmg_path="$OUTPUT_DIR/SnapCat-${VERSION}-${arch}.dmg"
+  local dmg_stage="$WORK_TMP/dmg-stage-${arch}"
+
+  log "  [${arch}] 执行 Release 构建 (ARCHS=${arch}, ONLY_ACTIVE_ARCH=NO)..."
+  xcodebuild \
+    -project "$REPO_ROOT/SnapCat.xcodeproj" \
+    -scheme SnapCat \
+    -configuration Release \
+    -derivedDataPath "$derived_data_path" \
+    ARCHS="$arch" \
+    ONLY_ACTIVE_ARCH=NO \
+    MARKETING_VERSION="$VERSION" \
+    CURRENT_PROJECT_VERSION="$BUILD" \
+    build
+
+  [[ -d "$app_path" ]] || die "未找到 ${arch} 构建产物: $app_path"
+  [[ -d "$app_path/Contents/Frameworks/Sparkle.framework" ]] \
+    || die "${arch} 产物缺少内嵌 Sparkle.framework: $app_path/Contents/Frameworks/Sparkle.framework"
+
+  local built_plist="$app_path/Contents/Info.plist"
+  local built_version built_build built_pubkey built_archs
+  built_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$built_plist")"
+  built_build="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$built_plist")"
+  built_pubkey="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$built_plist")"
+
+  [[ "$built_version" == "$VERSION" ]] || die "${arch} 产物 CFBundleShortVersionString 不一致: $built_version != $VERSION"
+  [[ "$built_build" == "$BUILD" ]] || die "${arch} 产物 CFBundleVersion 不一致: $built_build != $BUILD"
+  [[ "$built_pubkey" == "$EXPECTED_PUBKEY" ]] || die "${arch} 产物 SUPublicEDKey 不一致"
+
+  built_archs="$(lipo -archs "$app_path/Contents/MacOS/SnapCat" | xargs)"
+  [[ "$built_archs" == "$arch" ]] \
+    || die "${arch} 产物可执行文件架构校验失败: 期望 '${arch}'，实际为 '${built_archs}'"
+  log "  [${arch}] 架构校验通过 (lipo -archs: ${built_archs})"
+
+  log "  [${arch}] 执行 codesign --verify --deep --strict --verbose=2"
+  codesign --verify --deep --strict --verbose=2 "$app_path"
+
+  local sign_identity
+  sign_identity="$(codesign -dvv "$app_path" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)"
+  if [[ -z "$sign_identity" ]]; then
+    sign_identity="Developer ID Application: AUTUMUS TECHNOLOGY JOINT STOCK COMPANY (56G4374H4G)"
+  fi
+
+  # 打包 ZIP（Sparkle 静默更新包）
+  rm -f "$zip_path" "$dmg_path"
+  ditto -c -k --keepParent "$app_path" "$zip_path"
+
+  if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
+    log "  [${arch}] 提交 ZIP 至 Apple 公证 (profile=${NOTARY_PROFILE})..."
+    local notary_extra_args=()
+    if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+      notary_extra_args+=(--keychain "$NOTARY_KEYCHAIN")
+    fi
+    xcrun notarytool submit "$zip_path" --keychain-profile "$NOTARY_PROFILE" ${notary_extra_args[@]+"${notary_extra_args[@]}"} --wait
+    log "  [${arch}] 对 SnapCat.app 执行 stapler staple..."
+    xcrun stapler staple "$app_path"
+    rm -f "$zip_path"
+    ditto -c -k --keepParent "$app_path" "$zip_path"
+    codesign --verify --deep --strict "$app_path"
+  else
+    log "  [${arch}] 已显式跳过公证 (--skip-notarize)"
+  fi
+
+  # 打包 DMG（用户手动下载安装包：Retina 品牌视觉背景 + create-dmg 窗口布局 + Applications 快捷拖入）
+  log "  [${arch}] 制作定制视觉 DMG 安装镜像: $dmg_path"
+  rm -rf "$dmg_stage"
+  mkdir -p "$dmg_stage"
+  ditto "$app_path" "$dmg_stage/SnapCat.app"
+
+  local dmg_built_styled=0
+  local render_script="$SCRIPT_DIR/lib/render_dmg_bg.swift"
+  local cat_topper="$SCRIPT_DIR/assets/dmg-cat-topper.png"
+  if command -v create-dmg >/dev/null 2>&1 && [[ -f "$render_script" ]]; then
+    local bg_1x="$WORK_TMP/dmg-bg-${arch}.png"
+    local bg_2x="$WORK_TMP/dmg-bg-${arch}@2x.png"
+    local bg_tiff="$WORK_TMP/dmg-bg-${arch}.tiff"
+    local render_args=(
+      --version "$VERSION"
+      --arch "$arch"
+      --output-1x "$bg_1x"
+      --output-2x "$bg_2x"
+    )
+    if [[ -f "$cat_topper" ]]; then
+      render_args+=(--cat-topper "$cat_topper")
+    fi
+    swift "$render_script" "${render_args[@]}"
+
+    local bg_arg="$bg_2x"
+    if command -v tiffutil >/dev/null 2>&1; then
+      tiffutil -cathidpicheck "$bg_1x" "$bg_2x" -out "$bg_tiff" >/dev/null 2>&1
+      bg_arg="$bg_tiff"
+    fi
+
+    local create_dmg_args=(
+      --volname "SnapCat"
+      --background "$bg_arg"
+      --window-pos 200 120
+      --window-size 660 448
+      --icon-size 112
+      --text-size 13
+      --icon "SnapCat.app" 190 224
+      --hide-extension "SnapCat.app"
+      --app-drop-link 470 224
+      --no-internet-enable
+      --format UDZO
+      --hdiutil-retries 5
+    )
+    if [[ -n "$DMG_VOLICON_PATH" && -f "$DMG_VOLICON_PATH" ]]; then
+      create_dmg_args+=(--volicon "$DMG_VOLICON_PATH")
+    fi
+
+    rm -f "$dmg_path"
+    if create-dmg "${create_dmg_args[@]}" "$dmg_path" "$dmg_stage"; then
+      dmg_built_styled=1
+      log "  [${arch}] create-dmg 定制视觉镜像制作完成"
+    else
+      if [[ "${CI:-}" == "true" || "${SNAPCAT_ALLOW_PLAIN_DMG_FALLBACK:-0}" == "1" ]]; then
+        log "  [${arch}] WARNING: create-dmg 在无头环境失败，回退至标准 hdiutil 镜像"
+        rm -f "$dmg_path"
+      else
+        die "${arch} create-dmg 制作定制视觉镜像失败（若需在无头环境降级请设 SNAPCAT_ALLOW_PLAIN_DMG_FALLBACK=1）"
+      fi
+    fi
+  elif [[ "${CI:-}" != "true" && "${SNAPCAT_ALLOW_PLAIN_DMG_FALLBACK:-0}" != "1" ]]; then
+    die "缺少 create-dmg，请先执行 brew install create-dmg（或设置 SNAPCAT_ALLOW_PLAIN_DMG_FALLBACK=1 降级为普通 DMG）"
+  fi
+
+  if [[ "$dmg_built_styled" -eq 0 ]]; then
+    ln -s /Applications "$dmg_stage/Applications"
+    hdiutil create \
+      -volname "SnapCat" \
+      -srcfolder "$dmg_stage" \
+      -ov \
+      -format UDZO \
+      -imagekey zlib-level=9 \
+      "$dmg_path"
+  fi
+  rm -rf "$dmg_stage"
+
+  local dmg_sign_args=(--force --sign "$sign_identity")
+  if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
+    dmg_sign_args+=(--timestamp)
+  else
+    dmg_sign_args+=(--timestamp=none)
+  fi
+  log "  [${arch}] 对 DMG 执行代码签名 (${sign_identity})..."
+  codesign "${dmg_sign_args[@]}" "$dmg_path"
+  codesign --verify --verbose=2 "$dmg_path"
+  hdiutil verify "$dmg_path"
+
+  if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
+    log "  [${arch}] 提交 DMG 至 Apple 公证 (profile=${NOTARY_PROFILE})..."
+    local notary_extra_args=()
+    if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+      notary_extra_args+=(--keychain "$NOTARY_KEYCHAIN")
+    fi
+    xcrun notarytool submit "$dmg_path" --keychain-profile "$NOTARY_PROFILE" ${notary_extra_args[@]+"${notary_extra_args[@]}"} --wait
+    log "  [${arch}] 对 DMG 执行 stapler staple..."
+    xcrun stapler staple "$dmg_path"
+    xcrun stapler validate "$dmg_path"
+  fi
+
+  # Sparkle EdDSA 签名（针对 ZIP 更新包）
+  log "  [${arch}] 执行 Sparkle EdDSA 签名与复验..."
+  local sign_output ed_signature zip_length actual_zip_size dmg_length zip_sha256 dmg_sha256 dl_url
+  sign_output="$("$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" "$zip_path")"
+  log "  [${arch}] sign_update 输出: $sign_output"
+
+  read -r ed_signature zip_length < <(python3 -c '
 import re, sys
 text = sys.argv[1]
 sig_m = re.search(r"sparkle:edSignature=\"([^\"]+)\"", text)
@@ -511,16 +698,52 @@ len_m = re.search(r"length=\"([0-9]+)\"", text)
 if not sig_m or not len_m:
     sys.exit(f"无法解析 sign_update 输出: {text!r}")
 print(sig_m.group(1), len_m.group(1))
-' "$SIGN_OUTPUT")
+' "$sign_output")
 
-ACTUAL_ZIP_SIZE="$(stat -f%z "$ZIP_PATH")"
-if [[ "$ZIP_LENGTH" != "$ACTUAL_ZIP_SIZE" ]]; then
-  die "sign_update 返回的 length ($ZIP_LENGTH) 与实际 zip 大小 ($ACTUAL_ZIP_SIZE) 不一致"
-fi
+  actual_zip_size="$(stat -f%z "$zip_path")"
+  if [[ "$zip_length" != "$actual_zip_size" ]]; then
+    die "${arch} sign_update 返回的 length ($zip_length) 与实际 zip 大小 ($actual_zip_size) 不一致"
+  fi
 
-log "复验最终 ZIP EdDSA 签名..."
-"$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" --verify "$ZIP_PATH" "$ED_SIGNATURE"
+  "$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" --verify "$zip_path" "$ed_signature"
 
+  dmg_length="$(stat -f%z "$dmg_path")"
+  zip_sha256="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
+  dmg_sha256="$(shasum -a 256 "$dmg_path" | awk '{print $1}')"
+  dl_url="$(resolve_arch_download_url "$arch")"
+
+  case "$arch" in
+    arm64)
+      ARM64_APP_PATH="$app_path"
+      ARM64_DMG_PATH="$dmg_path"
+      ARM64_DMG_LENGTH="$dmg_length"
+      ARM64_DMG_SHA256="$dmg_sha256"
+      ARM64_ZIP_PATH="$zip_path"
+      ARM64_ZIP_LENGTH="$zip_length"
+      ARM64_ZIP_SHA256="$zip_sha256"
+      ARM64_ED_SIGNATURE="$ed_signature"
+      ARM64_DOWNLOAD_URL="$dl_url"
+      ;;
+    x86_64)
+      X86_64_APP_PATH="$app_path"
+      X86_64_DMG_PATH="$dmg_path"
+      X86_64_DMG_LENGTH="$dmg_length"
+      X86_64_DMG_SHA256="$dmg_sha256"
+      X86_64_ZIP_PATH="$zip_path"
+      X86_64_ZIP_LENGTH="$zip_length"
+      X86_64_ZIP_SHA256="$zip_sha256"
+      X86_64_ED_SIGNATURE="$ed_signature"
+      X86_64_DOWNLOAD_URL="$dl_url"
+      ;;
+  esac
+}
+
+log "步骤 4/6: 分别完成 arm64 与 x86_64 的构建、签名、DMG/ZIP 打包与 EdDSA 验签"
+build_and_package_arch "arm64"
+build_and_package_arch "x86_64"
+
+# 5. 双架构 appcast.xml 合并生成与严格校验
+log "步骤 5/6: 生成双架构 appcast.xml（arm64 硬件约束优先 + x86_64 Intel 条目）"
 NOTES_TMP="$WORK_TMP/notes.txt"
 printf '%s' "$NOTES" > "$NOTES_TMP"
 
@@ -535,9 +758,25 @@ python3 "$SCRIPT_DIR/lib/appcast.py" generate \
   --output "$APPCAST_PATH" \
   --version "$VERSION" \
   --build "$BUILD" \
-  --url "$DOWNLOAD_URL" \
-  --ed-signature "$ED_SIGNATURE" \
-  --length "$ZIP_LENGTH" \
+  --hardware-requirements "arm64" \
+  --guid "snapcat-${VERSION}-${BUILD}-arm64" \
+  --url "$ARM64_DOWNLOAD_URL" \
+  --ed-signature "$ARM64_ED_SIGNATURE" \
+  --length "$ARM64_ZIP_LENGTH" \
+  --min-system-version "15.0" \
+  --notes-file "$NOTES_TMP" \
+  --feed-link "https://github.com/${REPO}" \
+  --link "https://github.com/${REPO}/releases/tag/v${VERSION}"
+
+python3 "$SCRIPT_DIR/lib/appcast.py" generate \
+  --input "$APPCAST_PATH" \
+  --output "$APPCAST_PATH" \
+  --version "$VERSION" \
+  --build "$BUILD" \
+  --guid "snapcat-${VERSION}-${BUILD}-x86_64" \
+  --url "$X86_64_DOWNLOAD_URL" \
+  --ed-signature "$X86_64_ED_SIGNATURE" \
+  --length "$X86_64_ZIP_LENGTH" \
   --min-system-version "15.0" \
   --notes-file "$NOTES_TMP" \
   --feed-link "https://github.com/${REPO}" \
@@ -546,21 +785,24 @@ python3 "$SCRIPT_DIR/lib/appcast.py" generate \
 python3 "$SCRIPT_DIR/lib/appcast.py" verify "$APPCAST_PATH"
 
 # 6. 发布或演练收尾
-ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
 log "步骤 6/6: 汇总"
 cat <<EOF
 ------------------------------------------------------------
-SnapCat Release 摘要
-  模式:         $([[ "$DRY_RUN" -eq 1 ]] && echo "dry-run（未改动 git / 未发布）" || echo "正式发布")
-  版本:         ${VERSION} (${BUILD})
-  公证状态:     ${NOTARIZED_STATUS}
-  App 产物:     ${APP_PATH}
-  ZIP 产物:     ${ZIP_PATH}
-  ZIP 大小:     ${ZIP_LENGTH} bytes
-  ZIP SHA-256:  ${ZIP_SHA256}
-  EdDSA 签名:   ${ED_SIGNATURE}
-  下载地址:     ${DOWNLOAD_URL}
-  Appcast 产物: ${APPCAST_PATH}
+SnapCat Release 摘要（Apple Silicon + Intel 分架构）
+  模式:               $([[ "$DRY_RUN" -eq 1 ]] && echo "dry-run（未改动 git / 未发布）" || echo "正式发布")
+  版本:               ${VERSION} (${BUILD})
+  公证状态:           ${NOTARIZED_STATUS}
+  [arm64] App:        ${ARM64_APP_PATH}
+  [arm64] DMG:        ${ARM64_DMG_PATH} (${ARM64_DMG_LENGTH} bytes, sha256=${ARM64_DMG_SHA256})
+  [arm64] ZIP:        ${ARM64_ZIP_PATH} (${ARM64_ZIP_LENGTH} bytes, sha256=${ARM64_ZIP_SHA256})
+  [arm64] EdDSA:      ${ARM64_ED_SIGNATURE}
+  [arm64] Feed URL:   ${ARM64_DOWNLOAD_URL}
+  [x86_64] App:       ${X86_64_APP_PATH}
+  [x86_64] DMG:       ${X86_64_DMG_PATH} (${X86_64_DMG_LENGTH} bytes, sha256=${X86_64_DMG_SHA256})
+  [x86_64] ZIP:       ${X86_64_ZIP_PATH} (${X86_64_ZIP_LENGTH} bytes, sha256=${X86_64_ZIP_SHA256})
+  [x86_64] EdDSA:     ${X86_64_ED_SIGNATURE}
+  [x86_64] Feed URL:  ${X86_64_DOWNLOAD_URL}
+  Appcast 产物:       ${APPCAST_PATH}
 ------------------------------------------------------------
 EOF
 
@@ -570,7 +812,12 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 log "创建 GitHub Release v${VERSION} (${REPO})..."
-gh release create "v${VERSION}" "$ZIP_PATH" "$APPCAST_PATH" \
+gh release create "v${VERSION}" \
+  "$ARM64_DMG_PATH" \
+  "$X86_64_DMG_PATH" \
+  "$ARM64_ZIP_PATH" \
+  "$X86_64_ZIP_PATH" \
+  "$APPCAST_PATH" \
   --repo "$REPO" \
   --title "SnapCat ${VERSION}" \
   --notes "$NOTES"

@@ -434,6 +434,94 @@ class AppcastTest(unittest.TestCase):
             fh.write(build_xml(2, "1.0.1", 5, "1.2.0"))
         self.assertNotEqual(run_appcast("verify", asc_path).returncode, 0)
 
+    def test_dual_arch_same_build_orders_arm64_first_and_verifies(self) -> None:
+        out = self._path("dual.xml")
+        # Insert x86_64 first, then arm64: output must still place arm64 before x86_64.
+        sig_x86 = make_ed_signature(31)
+        sig_arm = make_ed_signature(32)
+        res_x86 = run_appcast(
+            "generate",
+            "--output",
+            out,
+            "--version",
+            "1.0.0",
+            "--build",
+            "1",
+            "--guid",
+            "snapcat-1.0.0-1-x86_64",
+            "--url",
+            "https://github.com/zfsherman/SnapCat/releases/download/v1.0.0/SnapCat-1.0.0-x86_64.zip",
+            "--ed-signature",
+            sig_x86,
+            "--length",
+            "6000000",
+        )
+        self.assertEqual(res_x86.returncode, 0, msg=res_x86.stderr)
+
+        res_arm = run_appcast(
+            "generate",
+            "--input",
+            out,
+            "--output",
+            out,
+            "--version",
+            "1.0.0",
+            "--build",
+            "1",
+            "--hardware-requirements",
+            "arm64",
+            "--guid",
+            "snapcat-1.0.0-1-arm64",
+            "--url",
+            "https://github.com/zfsherman/SnapCat/releases/download/v1.0.0/SnapCat-1.0.0-arm64.zip",
+            "--ed-signature",
+            sig_arm,
+            "--length",
+            "5500000",
+        )
+        self.assertEqual(res_arm.returncode, 0, msg=res_arm.stderr)
+
+        self.assertEqual(run_appcast("verify", out).returncode, 0)
+        tree = ET.parse(out)
+        items = tree.findall("./channel/item")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].findtext(f"{SPARKLE_NS}hardwareRequirements"), "arm64")
+        self.assertEqual(items[0].findtext("guid"), "snapcat-1.0.0-1-arm64")
+        self.assertIsNone(items[1].find(f"{SPARKLE_NS}hardwareRequirements"))
+        self.assertEqual(items[1].findtext("guid"), "snapcat-1.0.0-1-x86_64")
+
+        # Reversed ordering (x86_64 before arm64 for the same build) must fail verification.
+        reversed_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>SnapCat</title>
+    <item>
+      <title>SnapCat 1.0.0</title>
+      <sparkle:version>1</sparkle:version>
+      <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 30 Dec 2026 12:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/x86_64.zip" sparkle:edSignature="{sig_x86}" length="100" type="application/octet-stream" />
+    </item>
+    <item>
+      <title>SnapCat 1.0.0</title>
+      <sparkle:version>1</sparkle:version>
+      <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <pubDate>Wed, 30 Dec 2026 12:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/arm64.zip" sparkle:edSignature="{sig_arm}" length="100" type="application/octet-stream" />
+    </item>
+  </channel>
+</rss>
+"""
+        rev_path = self._path("reversed.xml")
+        with open(rev_path, "w", encoding="utf-8") as fh:
+            fh.write(reversed_xml)
+        rev_ver = run_appcast("verify", rev_path)
+        self.assertNotEqual(rev_ver.returncode, 0)
+        self.assertIn("arm64", rev_ver.stderr)
+
 
 class ReleaseScriptTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -445,11 +533,18 @@ class ReleaseScriptTest(unittest.TestCase):
         os.makedirs(self.fake_bin, exist_ok=True)
         os.makedirs(self.fake_sparkle, exist_ok=True)
         os.makedirs(os.path.join(self.fake_repo, "scripts", "lib"), exist_ok=True)
+        os.makedirs(os.path.join(self.fake_repo, "scripts", "assets"), exist_ok=True)
         os.makedirs(os.path.join(self.fake_repo, "Resources"), exist_ok=True)
 
         # Isolate shell tests in a temporary repo copy so real project.yml / caches are never touched.
         shutil.copy2(RELEASE_SCRIPT, os.path.join(self.fake_repo, "scripts", "release.sh"))
         shutil.copy2(APPCAST_SCRIPT, os.path.join(self.fake_repo, "scripts", "lib", "appcast.py"))
+        render_bg = os.path.join(SCRIPT_DIR, "lib", "render_dmg_bg.swift")
+        if os.path.exists(render_bg):
+            shutil.copy2(render_bg, os.path.join(self.fake_repo, "scripts", "lib", "render_dmg_bg.swift"))
+        cat_topper = os.path.join(SCRIPT_DIR, "assets", "dmg-cat-topper.png")
+        if os.path.exists(cat_topper):
+            shutil.copy2(cat_topper, os.path.join(self.fake_repo, "scripts", "assets", "dmg-cat-topper.png"))
         shutil.copy2(os.path.join(REPO_ROOT, "project.yml"), os.path.join(self.fake_repo, "project.yml"))
         shutil.copy2(
             os.path.join(REPO_ROOT, "Resources", "Info.plist"),
@@ -773,6 +868,188 @@ printf '200'
         self.assertIn("SENTINEL_XCODEGEN_CALLED", ok_res.stderr)
         with open(project_yml_path, "rb") as fh:
             self.assertEqual(fh.read(), before_project_yml)
+
+    def test_dual_arch_dmg_and_zip_release_pipeline_end_to_end(self) -> None:
+        gh_log = os.path.join(self.tmpdir.name, "gh-release-args.log")
+        create_dmg_log = os.path.join(self.tmpdir.name, "create-dmg-args.log")
+        sig_arm = make_ed_signature(61)
+        sig_x86 = make_ed_signature(62)
+
+        write_executable(
+            os.path.join(self.fake_bin, "create-dmg"),
+            f"""#!/usr/bin/env bash
+printf '%s\\n' "$@" >> "{create_dmg_log}"
+args=("$@")
+n=${{#args[@]}}
+out="${{args[$((n - 2))]}}"
+printf 'fake-styled-dmg-payload-%s' "$(basename "$out")" > "$out"
+exit 0
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "xcodegen"),
+            "#!/usr/bin/env bash\nexit 0\n",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "xcodebuild"),
+            """#!/usr/bin/env bash
+set -euo pipefail
+derived=''
+arch=''
+ver=''
+build=''
+for arg in "$@"; do
+  case "$arg" in
+    ARCHS=*) arch="${arg#ARCHS=}" ;;
+    MARKETING_VERSION=*) ver="${arg#MARKETING_VERSION=}" ;;
+    CURRENT_PROJECT_VERSION=*) build="${arg#CURRENT_PROJECT_VERSION=}" ;;
+  esac
+done
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-derivedDataPath" ]]; then
+    derived="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+app="${derived}/Build/Products/Release/SnapCat.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks/Sparkle.framework"
+printf '%s' "$arch" > "$app/Contents/MacOS/SnapCat"
+cp "Resources/Info.plist" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $ver" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$app/Contents/Info.plist"
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "lipo"),
+            """#!/usr/bin/env bash
+cat "$2"
+printf '\\n'
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "codesign"),
+            """#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == "-dvv" ]]; then
+    echo "Authority=Developer ID Application: Test (56G4374H4G)" >&2
+    exit 0
+  fi
+done
+exit 0
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "ditto"),
+            """#!/usr/bin/env bash
+if [[ "$1" == "-c" ]]; then
+  out="${@: -1}"
+  printf 'fake-zip-payload-%s' "$(basename "$out")" > "$out"
+  exit 0
+fi
+mkdir -p "$2"
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_bin, "hdiutil"),
+            """#!/usr/bin/env bash
+if [[ "$1" == "create" ]]; then
+  out="${@: -1}"
+  printf 'fake-dmg-payload-%s' "$(basename "$out")" > "$out"
+  exit 0
+fi
+if [[ "$1" == "verify" ]]; then
+  [[ -f "$2" ]] && exit 0 || exit 1
+fi
+exit 0
+""",
+        )
+        write_executable(
+            os.path.join(self.fake_sparkle, "sign_update"),
+            f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == "--verify" ]]; then
+    exit 0
+  fi
+done
+zip_path="${{@: -1}}"
+size="$(stat -f%z "$zip_path")"
+if [[ "$zip_path" == *"-arm64.zip" ]]; then
+  printf 'sparkle:edSignature="{sig_arm}" length="%s"\\n' "$size"
+else
+  printf 'sparkle:edSignature="{sig_x86}" length="%s"\\n' "$size"
+fi
+""",
+        )
+        self._write_fake_gh(
+            f"""#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[]'; exit 0 ;;
+  "release create")
+    printf '%s\\n' "$@" > "{gh_log}"
+    exit 0
+    ;;
+esac
+exit 1
+"""
+        )
+
+        res = self._run_release(
+            [
+                "--version",
+                "1.0.0",
+                "--build",
+                "1",
+                "--notes",
+                "首个正式版",
+                "--skip-notarize",
+                "--no-bump-project-yml",
+            ]
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+        out_dir = os.path.join(self.fake_repo, ".build", "release", "1.0.0")
+        for fname in (
+            "SnapCat-1.0.0-arm64.dmg",
+            "SnapCat-1.0.0-x86_64.dmg",
+            "SnapCat-1.0.0-arm64.zip",
+            "SnapCat-1.0.0-x86_64.zip",
+            "appcast.xml",
+        ):
+            self.assertTrue(os.path.exists(os.path.join(out_dir, fname)), msg=f"缺少产物 {fname}")
+
+        appcast_tree = ET.parse(os.path.join(out_dir, "appcast.xml"))
+        items = appcast_tree.findall("./channel/item")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].findtext(f"{SPARKLE_NS}hardwareRequirements"), "arm64")
+        self.assertTrue((items[0].find("enclosure").attrib["url"]).endswith("SnapCat-1.0.0-arm64.zip"))
+        self.assertIsNone(items[1].find(f"{SPARKLE_NS}hardwareRequirements"))
+        self.assertTrue((items[1].find("enclosure").attrib["url"]).endswith("SnapCat-1.0.0-x86_64.zip"))
+
+        with open(gh_log, "r", encoding="utf-8") as fh:
+            gh_args = [line.strip() for line in fh if line.strip()]
+        uploaded_basenames = [os.path.basename(arg) for arg in gh_args if arg.startswith(out_dir)]
+        self.assertEqual(
+            uploaded_basenames,
+            [
+                "SnapCat-1.0.0-arm64.dmg",
+                "SnapCat-1.0.0-x86_64.dmg",
+                "SnapCat-1.0.0-arm64.zip",
+                "SnapCat-1.0.0-x86_64.zip",
+                "appcast.xml",
+            ],
+        )
+
+        with open(create_dmg_log, "r", encoding="utf-8") as fh:
+            dmg_args_text = fh.read()
+        self.assertIn("--background", dmg_args_text)
+        self.assertIn("--window-size", dmg_args_text)
+        self.assertIn("--app-drop-link", dmg_args_text)
+        self.assertIn("SnapCat-1.0.0-arm64.dmg", dmg_args_text)
+        self.assertIn("SnapCat-1.0.0-x86_64.dmg", dmg_args_text)
 
 
 if __name__ == "__main__":

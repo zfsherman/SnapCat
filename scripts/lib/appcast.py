@@ -53,9 +53,28 @@ class AppcastItem:
     length: int
     enclosure_type: str = DEFAULT_ENCLOSURE_TYPE
     minimum_system_version: str = DEFAULT_MIN_SYSTEM_VERSION
+    hardware_requirements: str = ""
     description_html: str = ""
     link: str = ""
     guid: str = ""
+
+
+def _normalize_hardware_requirements(raw: str) -> str:
+    tokens = [part.strip().lower() for part in re.split(r"[\s,]+", raw.strip()) if part.strip()]
+    seen: list[str] = []
+    for tok in tokens:
+        if not re.fullmatch(r"[a-z0-9_+-]+", tok):
+            raise AppcastError(f"sparkle:hardwareRequirements 包含非法项: {tok!r}")
+        if tok not in seen:
+            seen.append(tok)
+    return ",".join(seen)
+
+
+def _item_sort_key(item: AppcastItem) -> tuple[int, int, str]:
+    reqs = [r for r in item.hardware_requirements.split(",") if r]
+    # Sparkle picks the first matching item when versions are equal, so arm64 must precede generic/x86_64.
+    arch_priority = 0 if "arm64" in reqs else 1
+    return (-item.build, arch_priority, item.hardware_requirements)
 
 
 def _sparkle_tag(local: str) -> str:
@@ -233,6 +252,8 @@ def parse_appcast_xml(xml_text: str) -> tuple[dict[str, str], list[AppcastItem]]
         min_sys = _item_attr_or_child(item_elem, enclosure, "minimumSystemVersion")
         if not min_sys:
             raise AppcastError(f"第 {index} 个 <item> 缺少 sparkle:minimumSystemVersion")
+        hw_req_raw = _item_attr_or_child(item_elem, enclosure, "hardwareRequirements")
+        hardware_requirements = _normalize_hardware_requirements(hw_req_raw) if hw_req_raw else ""
         title = _child_text(item_elem, "title") or f"SnapCat {short_version}"
         pub_date = _validate_pub_date(_child_text(item_elem, "pubDate"))
         url = _validate_url(enclosure.attrib.get("url", ""))
@@ -260,6 +281,7 @@ def parse_appcast_xml(xml_text: str) -> tuple[dict[str, str], list[AppcastItem]]
                 length=length,
                 enclosure_type=enc_type,
                 minimum_system_version=min_sys,
+                hardware_requirements=hardware_requirements,
                 description_html=description_html,
                 link=link,
                 guid=guid,
@@ -270,15 +292,17 @@ def parse_appcast_xml(xml_text: str) -> tuple[dict[str, str], list[AppcastItem]]
 
 
 def merge_item(existing_items: list[AppcastItem], new_item: AppcastItem) -> list[AppcastItem]:
-    """Upsert new_item by integer build number and sort descending."""
-    by_build: dict[int, AppcastItem] = {item.build: item for item in existing_items}
-    by_build[new_item.build] = new_item
-    return sorted(by_build.values(), key=lambda it: it.build, reverse=True)
+    """Upsert new_item by (build, hardware_requirements) and sort descending by build (arm64 first)."""
+    by_key: dict[tuple[int, str], AppcastItem] = {
+        (item.build, item.hardware_requirements): item for item in existing_items
+    }
+    by_key[(new_item.build, new_item.hardware_requirements)] = new_item
+    return sorted(by_key.values(), key=_item_sort_key)
 
 
 def render_appcast_xml(meta: dict[str, str], items: list[AppcastItem]) -> str:
     """Render a Sparkle 2 compliant appcast.xml document."""
-    sorted_items = sorted(items, key=lambda it: it.build, reverse=True)
+    sorted_items = sorted(items, key=_item_sort_key)
     lines: list[str] = [
         '<?xml version="1.0" encoding="utf-8"?>',
         (
@@ -309,6 +333,12 @@ def render_appcast_xml(meta: dict[str, str], items: list[AppcastItem]) -> str:
             f"{xml_escape(item.minimum_system_version)}"
             "</sparkle:minimumSystemVersion>"
         )
+        if item.hardware_requirements:
+            lines.append(
+                "      <sparkle:hardwareRequirements>"
+                f"{xml_escape(item.hardware_requirements)}"
+                "</sparkle:hardwareRequirements>"
+            )
         lines.append(f"      <pubDate>{xml_escape(item.pub_date)}</pubDate>")
         if item.description_html:
             lines.append(f"      <description>{_escape_cdata(item.description_html)}</description>")
@@ -333,18 +363,29 @@ def verify_appcast_xml(xml_text: str) -> list[AppcastItem]:
     if not items:
         raise AppcastError("appcast.xml 必须至少包含一个 <item>")
 
-    seen_builds: set[int] = set()
+    seen_keys: set[tuple[int, str]] = set()
     prev_build: int | None = None
+    prev_non_arm64_for_build: dict[int, bool] = {}
     for item in items:
-        if item.build in seen_builds:
-            raise AppcastError(f"检测到重复的 sparkle:version: {item.build}")
-        seen_builds.add(item.build)
+        key = (item.build, item.hardware_requirements)
+        if key in seen_keys:
+            suffix = f" ({item.hardware_requirements})" if item.hardware_requirements else ""
+            raise AppcastError(f"检测到重复的 sparkle:version: {item.build}{suffix}")
+        seen_keys.add(key)
 
         if prev_build is not None and item.build > prev_build:
             raise AppcastError(
                 f"<item> 未按 sparkle:version 降序排列: {prev_build} -> {item.build}"
             )
         prev_build = item.build
+
+        is_arm64 = "arm64" in [r for r in item.hardware_requirements.split(",") if r]
+        if is_arm64 and prev_non_arm64_for_build.get(item.build, False):
+            raise AppcastError(
+                f"同一 build ({item.build}) 中带 arm64 硬件要求的 <item> 必须排在通用/Intel 条目之前"
+            )
+        if not is_arm64:
+            prev_non_arm64_for_build[item.build] = True
 
         if not item.title.strip():
             raise AppcastError(f"build {item.build} 缺少标题")
@@ -390,6 +431,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     min_sys = args.min_system_version.strip()
     if not min_sys:
         raise AppcastError("--min-system-version 不能为空")
+    hw_req = _normalize_hardware_requirements(args.hardware_requirements) if args.hardware_requirements else ""
 
     meta: dict[str, str] = {
         "title": args.feed_title,
@@ -419,6 +461,10 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 f"新 build ({build}) 必须严格大于既有 appcast 最高 sparkle:version ({max_existing_build})"
             )
 
+    default_guid = f"snapcat-{short_version}-{build}"
+    if hw_req:
+        default_guid = f"{default_guid}-{hw_req.replace(',', '-')}"
+
     new_item = AppcastItem(
         title=args.title or f"SnapCat {short_version}",
         build=build,
@@ -429,9 +475,10 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         length=length,
         enclosure_type=args.enclosure_type,
         minimum_system_version=min_sys,
+        hardware_requirements=hw_req,
         description_html=render_release_notes_html(raw_notes),
         link=args.link or "",
-        guid=f"snapcat-{short_version}-{build}",
+        guid=(args.guid.strip() if args.guid else default_guid),
     )
 
     merged = merge_item(existing_items, new_item)
@@ -473,6 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--ed-signature", required=True, help="Sparkle EdDSA 签名（sparkle:edSignature）")
     gen.add_argument("--length", required=True, help="更新包字节大小（正整数）")
     gen.add_argument("--min-system-version", default=DEFAULT_MIN_SYSTEM_VERSION, help="最低 macOS 版本，默认 15.0")
+    gen.add_argument(
+        "--hardware-requirements",
+        default="",
+        help="Sparkle 硬件要求（例如 arm64，留空表示 Intel/通用）",
+    )
+    gen.add_argument("--guid", default="", help="自定义 item guid（可选）")
     gen.add_argument("--title", default="", help="版本条目标题，默认 SnapCat <version>")
     gen.add_argument("--notes", default=None, help="更新说明文本")
     gen.add_argument("--notes-file", default=None, help="更新说明文件路径")

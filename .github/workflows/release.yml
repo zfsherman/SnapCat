@@ -120,12 +120,16 @@ jobs:
             echo "use_notarize=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install XcodeGen
+      - name: Install XcodeGen & create-dmg
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           fi
+          if ! command -v create-dmg >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install create-dmg
+          fi
           xcodegen --version
+          create-dmg --version
 
       - name: Cache SwiftPM & Sparkle CLI tools
         uses: actions/cache@v4
@@ -249,7 +253,10 @@ jobs:
         with:
           name: SnapCat-release-${{ steps.meta.outputs.version }}
           path: |
-            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}.zip
+            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}-arm64.dmg
+            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}-x86_64.dmg
+            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}-arm64.zip
+            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}-x86_64.zip
             .build/release/${{ steps.meta.outputs.version }}/appcast.xml
           retention-days: 30
 
