@@ -33,6 +33,7 @@ public protocol UpdateServiceControlling: AnyObject {
     func start()
     func shutdown()
     func triggerRestartToUpdate()
+    func handleTerminationCancelled()
     func setCaptureGuard(active: Bool, reason: String?)
 }
 

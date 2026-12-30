@@ -263,6 +263,7 @@ public final class AppCoordinator: SnapCatAppActions {
         }
 
         if isHandlingQuit {
+            updateService.handleTerminationCancelled()
             return .terminateCancel
         }
 
@@ -271,6 +272,7 @@ public final class AppCoordinator: SnapCatAppActions {
             isHandlingQuit = true
             guard presentActiveRecordingQuitAlert() else {
                 isHandlingQuit = false
+                updateService.handleTerminationCancelled()
                 return .terminateCancel
             }
             activeQuitTask = Task { @MainActor [weak self] in

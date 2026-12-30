@@ -6,7 +6,11 @@ import Sparkle
 public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPUUserDriver, SPUUpdaterDelegate {
     public private(set) var state: UpdateButtonState = .hidden {
         didSet {
-            if state != oldValue { onStateChange?(state) }
+            guard state != oldValue else { return }
+            restartTimeoutTask?.cancel()
+            restartTimeoutTask = nil
+            if case .restarting = state { scheduleRestartTimeout() }
+            onStateChange?(state)
         }
     }
     public var onStateChange: ((UpdateButtonState) -> Void)?
@@ -22,7 +26,15 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
     // belong to the current session and must be consumed at most once.
     private var immediateInstallationBlock: (() -> Void)?
     private var pendingInstallReply: ((SPUUserUpdateChoice) -> Void)?
+    private var retryTerminatingApplication: (() -> Void)?
     private var downloadVersion: String?
+    private let restartTimeoutNanoseconds: UInt64
+    private var restartTimeoutTask: Task<Void, Never>?
+
+    public init(restartTimeoutNanoseconds: UInt64 = 5_000_000_000) {
+        self.restartTimeoutNanoseconds = restartTimeoutNanoseconds
+        super.init()
+    }
 
     public func start() {
         start(environment: ProcessInfo.processInfo.environment)
@@ -85,13 +97,41 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
             onUserNotice?(captureGuardReason ?? "请先完成截图或停止录屏后再更新")
             return
         }
-        if let immediateInstallationBlock {
+        if let restart = immediateInstallationBlock ?? retryTerminatingApplication {
             state = .restarting(version: version)
-            immediateInstallationBlock()
+            restart()
         } else if let reply = pendingInstallReply {
             pendingInstallReply = nil
             state = .restarting(version: version)
             reply(.install)
+        }
+    }
+
+    public func handleTerminationCancelled() {
+        recoverRestart()
+    }
+
+    private func scheduleRestartTimeout() {
+        // A modal window can prevent the app from receiving any quit event.
+        restartTimeoutTask = Task { [weak self, restartTimeoutNanoseconds] in
+            try? await Task.sleep(nanoseconds: restartTimeoutNanoseconds)
+            guard !Task.isCancelled else { return }
+            self?.recoverRestart(timeout: true)
+        }
+    }
+
+    private func recoverRestart(timeout: Bool = false) {
+        guard case .restarting(let version) = state else { return }
+        let canRetry = immediateInstallationBlock != nil || retryTerminatingApplication != nil
+        if canRetry {
+            state = .readyToRestart(version: version)
+        } else {
+            resetInstallation()
+        }
+        if timeout {
+            onUserNotice?("未能自动退出以完成更新，请重试")
+        } else if !canRetry {
+            onUserNotice?("更新未完成，请稍后重试")
         }
     }
 
@@ -121,6 +161,11 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
         // A terminal abort releases the automatic driver behind its weak install action.
         immediateInstallationBlock = nil
         handleFailure()
+    }
+
+    public func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        // The cycle may finish without a user-driver dismissal.
+        if immediateInstallationBlock == nil { dismissUpdateInstallation() }
     }
 
     // MARK: - Silent user driver
@@ -171,8 +216,9 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
     public func dismissUpdateInstallation() {
         // Dismissing the UI session does not revoke the install-on-quit handoff.
         pendingInstallReply = nil
+        retryTerminatingApplication = nil
         downloadVersion = nil
-        if immediateInstallationBlock == nil, state.isInteractive { state = .hidden }
+        if immediateInstallationBlock == nil { handleFailure() }
     }
 
     public func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
@@ -201,6 +247,7 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
     private func resetInstallation() {
         immediateInstallationBlock = nil
         pendingInstallReply = nil
+        retryTerminatingApplication = nil
         downloadVersion = nil
         state = .hidden
     }
@@ -216,5 +263,8 @@ public final class SparkleSilentUpdater: NSObject, UpdateServiceControlling, SPU
     public func showInstallingUpdate(
         withApplicationTerminated applicationTerminated: Bool,
         retryTerminatingApplication: @escaping () -> Void
-    ) {}
+    ) {
+        guard case .restarting = state else { return }
+        self.retryTerminatingApplication = applicationTerminated ? nil : retryTerminatingApplication
+    }
 }

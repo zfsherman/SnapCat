@@ -45,6 +45,8 @@ final class SparkleSilentUpdaterTests: XCTestCase {
         XCTAssertTrue(service.responds(to: #selector(SPUUpdaterDelegate.updaterShouldPromptForPermissionToCheck(forUpdates:))))
         XCTAssertTrue(service.responds(to: #selector(SPUUpdaterDelegate.feedURLString(for:))))
         XCTAssertTrue(service.responds(to: #selector(SPUUpdaterDelegate.updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:))))
+        XCTAssertTrue(service.responds(to: #selector(SPUUpdaterDelegate.updater(_:didAbortWithError:))))
+        XCTAssertTrue(service.responds(to: #selector(SPUUpdaterDelegate.updater(_:didFinishUpdateCycleFor:error:))))
         service.onStateChange = { _ in XCTFail("Unexpected visible state") }
         service.onUserNotice = { _ in XCTFail("Unexpected toast") }
         var permissions = [SUUpdatePermissionResponse]()
@@ -136,6 +138,131 @@ final class SparkleSilentUpdaterTests: XCTestCase {
         service.showReady { replies.append($0) }
         XCTAssertEqual(replies, [.dismiss, .dismiss])
         XCTAssertEqual(service.state, .hidden)
+    }
+
+    func testAbortRevokesAutomaticHandoffAndCycleCompletionDoesNotNotifyTwice() {
+        let service = SparkleSilentUpdater()
+        // Only supply the delegate argument. Never start this updater or schedule a check.
+        let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: service, delegate: service)
+        var notices = [String]()
+        var installs = 0
+        service.onUserNotice = { notices.append($0) }
+        service.stageAutomaticUpdate(version: "1.1.0") { installs += 1 }
+        service.updater(updater, didFinishUpdateCycleFor: .updatesInBackground, error: nil)
+        XCTAssertEqual(service.state, ready)
+        service.triggerRestartToUpdate()
+        XCTAssertEqual(service.state, restarting)
+        service.updater(updater, didAbortWithError: CancellationError())
+        XCTAssertEqual(service.state, .hidden)
+        service.updater(updater, didFinishUpdateCycleFor: .updatesInBackground, error: CancellationError())
+        service.dismissUpdateInstallation()
+        XCTAssertEqual(notices, ["更新未完成，请稍后重试"])
+        service.showReady { XCTAssertEqual($0, .install) }
+        service.triggerRestartToUpdate()
+        XCTAssertEqual(installs, 1)
+        XCTAssertEqual(service.state, .restarting(version: ""))
+        service.updater(updater, didFinishUpdateCycleFor: .updatesInBackground, error: nil)
+        XCTAssertEqual(service.state, .hidden)
+        XCTAssertEqual(notices.count, 2)
+    }
+
+    func testDismissDuringUIRestartReleasesCoordinatorCaptureLock() {
+        let service = SparkleSilentUpdater()
+        let permissionService = permissions()
+        let coordinator = AppCoordinator(permissionService: permissionService, updateService: service)
+        var notices = [String]()
+        service.onUserNotice = { notices.append($0) }
+        service.handleUpdateFound(version: "1.1.0", informationOnly: false, stage: .installing) {
+            XCTAssertEqual($0, .install)
+        }
+        coordinator.triggerRestartToUpdate()
+        service.showInstallingUpdate(withApplicationTerminated: false) { XCTFail("Expired retry") }
+        XCTAssertEqual(coordinator.updateState, restarting)
+        permissionService.markNeedsRelaunch(.screenRecording)
+        coordinator.startScreenshotFlow()
+        XCTAssertEqual(coordinator.permissions.screenRecording, .notGranted)
+
+        service.dismissUpdateInstallation()
+        XCTAssertEqual(coordinator.updateState, .hidden)
+        XCTAssertEqual(notices, ["更新未完成，请稍后重试"])
+        coordinator.startScreenshotFlow()
+        XCTAssertEqual(coordinator.permissions.screenRecording, .needsRelaunch)
+        permissionService.clearTrackingState(for: .screenRecording)
+        coordinator.startRecordingPrepFlow()
+        XCTAssertEqual(coordinator.permissions.screenRecording, .notGranted)
+        coordinator.shutdown()
+    }
+
+    func testCancelledTerminationRetriesWithoutReusingInstallReply() {
+        let service = SparkleSilentUpdater()
+        var replies = [SPUUserUpdateChoice]()
+        var retries = 0
+        var notices = [String]()
+        service.onUserNotice = { notices.append($0) }
+        service.handleUpdateFound(version: "1.1.0", informationOnly: false, stage: .installing) { replies.append($0) }
+        service.triggerRestartToUpdate()
+        service.showInstallingUpdate(withApplicationTerminated: false) { retries += 1 }
+        service.handleTerminationCancelled()
+        XCTAssertEqual(service.state, ready)
+        XCTAssertTrue(notices.isEmpty)
+        service.setCaptureGuard(active: true, reason: "录屏中")
+        service.triggerRestartToUpdate()
+        XCTAssertEqual(retries, 0)
+        service.setCaptureGuard(active: false, reason: nil)
+        for count in 1...2 {
+            service.triggerRestartToUpdate()
+            XCTAssertEqual(service.state, restarting)
+            XCTAssertEqual(retries, count)
+            service.handleTerminationCancelled()
+            XCTAssertEqual(service.state, ready)
+        }
+        XCTAssertEqual(replies, [.install])
+        XCTAssertEqual(notices, ["录屏中"])
+        service.dismissUpdateInstallation()
+        XCTAssertEqual(service.state, .hidden)
+    }
+
+    func testCancelledTerminationWithoutLiveHandlerUnlocksAndNotifiesOnce() {
+        let service = SparkleSilentUpdater()
+        var notices = [String]()
+        service.onUserNotice = { notices.append($0) }
+        service.showReady { XCTAssertEqual($0, .install) }
+        service.triggerRestartToUpdate()
+        service.showInstallingUpdate(withApplicationTerminated: true) { XCTFail("Cannot retry a terminated app") }
+        service.handleTerminationCancelled()
+        service.handleTerminationCancelled()
+        XCTAssertEqual(service.state, .hidden)
+        XCTAssertEqual(notices, ["更新未完成，请稍后重试"])
+    }
+
+    func testRestartTimeoutUnlocksWithAndWithoutReusableAction() async throws {
+        for canRetry in [true, false] {
+            let service = SparkleSilentUpdater(restartTimeoutNanoseconds: 50_000_000)
+            var notices = [String]()
+            var installs = 0
+            service.onUserNotice = { notices.append($0) }
+            if canRetry {
+                service.stageAutomaticUpdate(version: "1.1.0") { installs += 1 }
+            } else {
+                service.handleUpdateFound(version: "1.1.0", informationOnly: false, stage: .installing) { _ in
+                    installs += 1
+                }
+            }
+            service.triggerRestartToUpdate()
+            XCTAssertEqual(service.state, restarting)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while service.state == restarting && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(service.state, canRetry ? ready : .hidden)
+            XCTAssertEqual(notices, ["未能自动退出以完成更新，请重试"])
+            service.triggerRestartToUpdate()
+            XCTAssertEqual(installs, canRetry ? 2 : 1)
+            service.shutdown()
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertEqual(service.state, .hidden)
+            XCTAssertEqual(notices.count, 1)
+        }
     }
 
     func testRestartErrorWithReusableHandlerAllowsRetryAndAcknowledgesCompletion() {
