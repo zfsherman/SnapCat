@@ -619,12 +619,12 @@ build_and_package_arch() {
       --volname "SnapCat"
       --background "$bg_arg"
       --window-pos 200 120
-      --window-size 660 448
+      --window-size 660 460
       --icon-size 112
       --text-size 13
-      --icon "SnapCat.app" 190 224
+      --icon "SnapCat.app" 190 220
       --hide-extension "SnapCat.app"
-      --app-drop-link 470 224
+      --app-drop-link 470 220
       --no-internet-enable
       --format UDZO
       --hdiutil-retries 5

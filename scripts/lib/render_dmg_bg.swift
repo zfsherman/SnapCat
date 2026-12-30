@@ -222,7 +222,7 @@ func renderDMGBackground(
     )
 
     // 3. Signature Brand Viewfinder Stage (echoing SnapCat's icon: blue frame + 4 corner anchors + coral-red shutter button)
-    let frameRect = CGRect(x: 68, y: 126, width: 524, height: 210)
+    let frameRect = CGRect(x: 68, y: 122, width: 524, height: 208)
 
     // Coral-red shutter button resting on the top-right edge of the viewfinder frame
     let shutterRect = CGRect(
@@ -348,15 +348,15 @@ func renderDMGBackground(
     }
 
     // 5. Inside the viewfinder: Left icon pedestal + Right Applications drop zone + Sky-blue arrow
-    // Exact Finder icon coordinates: SnapCat.app at (190, 224), Applications at (470, 224)
-    let leftCenter = CGPoint(x: 190, y: 224)
-    let rightCenter = CGPoint(x: 470, y: 224)
+    // Exact Finder icon coordinates: SnapCat.app at (190, 220), Applications at (470, 220)
+    let leftCenter = CGPoint(x: 190, y: 220)
+    let rightCenter = CGPoint(x: 470, y: 220)
 
     let dropRect = CGRect(
         x: rightCenter.x - 76,
         y: rightCenter.y - 74,
         width: 152,
-        height: 166
+        height: 164
     )
     let dropPath = CGPath(roundedRect: dropRect, cornerWidth: 22, cornerHeight: 22, transform: nil)
     cg.saveGState()
@@ -385,7 +385,7 @@ func renderDMGBackground(
         )
     }
 
-    let arrowY: CGFloat = 228
+    let arrowY: CGFloat = 224
     let arrowCenterX = width / 2.0
 
     let dots: [(CGFloat, CGFloat, CGFloat)] = [
@@ -417,7 +417,7 @@ func renderDMGBackground(
     cg.strokePath()
     cg.restoreGState()
 
-    // 6. Bottom clean instruction line
+    // 6. Bottom clean instruction line (leaves generous bottom margin even when Finder Tab Bar is visible)
     let hintText = "将 SnapCat 拖入“应用程序”以完成安装" as NSString
     let hintFont = NSFont.systemFont(ofSize: 13, weight: .regular)
     let hintAttrs: [NSAttributedString.Key: Any] = [
@@ -426,7 +426,7 @@ func renderDMGBackground(
     ]
     let hintSize = hintText.size(withAttributes: hintAttrs)
     hintText.draw(
-        at: NSPoint(x: (width - hintSize.width) / 2.0, y: 368),
+        at: NSPoint(x: (width - hintSize.width) / 2.0, y: 352),
         withAttributes: hintAttrs
     )
 
@@ -497,7 +497,7 @@ func savePNG(_ rep: NSBitmapImageRep, to path: String) {
 
 let args = parseArguments()
 let width: CGFloat = 660
-let height: CGFloat = 420
+let height: CGFloat = 432
 
 if !args.output1x.isEmpty {
     let rep1x = renderDMGBackground(
