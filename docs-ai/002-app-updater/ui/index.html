@@ -87,9 +87,15 @@ html[data-offline] .status-template{mask-image:url(data:image/png;base64,iVBORw0
 .pop .folder{width:100%;justify-content:start;gap:7px;height:38px;padding:0 3px;font-size:12px}
 .pop .folder .parent,.pop .folder .dir{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .folder i:first-child{color:var(--link);margin-right:2px}.folder i:not(:first-child),.folder .parent{color:var(--muted)}
-.commands{height:44px;border-top:1px solid var(--line);justify-content:space-between}
-.cmd{height:30px;gap:7px;padding:0 4px}.cmd i{color:var(--muted)}
-.cmd kbd{font:12px -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:1px;color:var(--muted);margin-left:3px}
+/* Match the folder symbol's visible leading edge (3px inset + 1px glyph bearing).
+   The optional update precedes both fixed trailing commands. */
+.hub .commands{position:relative;height:44px;padding-left:4px;gap:6px}
+.commands::before{content:"";position:absolute;inset:0 0 auto;height:1px;background:var(--line)}
+.commands button{width:28px;height:28px;padding:0;border-radius:7px}
+.cmd{color:var(--muted)}
+.cmd:enabled:hover{background:var(--track);color:var(--ink)}
+.cmd:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+.installed-version{margin-right:auto;font-size:12px;line-height:16px;color:var(--meta);font-variant-numeric:tabular-nums}
 .empty{height:110px;display:grid;align-content:center;justify-items:center;gap:5px}
 .empty i{color:var(--meta);margin-bottom:4px}.empty strong{font-weight:550}
 .lamps{display:flex;gap:8px;align-items:center}.lamps b{border-radius:50%;width:12px;height:12px;background:#ff5f57;box-shadow:inset 0 0 0 1px #0001}.lamps b+b{background:#febc2e}.lamps b+b+b{background:#28c840}
@@ -407,19 +413,15 @@ dialog{background:var(--bg);border:none;box-shadow:var(--shadow);border-radius:1
 @media(prefers-reduced-motion:reduce){*,.navitems:before{transition:none!important;animation:none!important}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass{background:var(--paper);backdrop-filter:none;outline:1px solid var(--muted)}}
 
-/* A ready update shares the existing command bar. Its footprint stays
-   constant during restart, and never participates in panel sizing. */
 .commands .upgrade{
- display:inline-flex;align-items:center;justify-content:center;flex:none;
- width:88px;height:25px;min-height:25px;gap:5px;padding:0 7px;border-radius:6px;
- font-size:12px;font-weight:550;line-height:16px;font-variant-numeric:tabular-nums;
- color:var(--link);background:var(--current);
- box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--sky) 19%,transparent);
+ --update-bg:#edf5ff;--update-edge:#c7e0ff;
+ color:var(--link);background:var(--update-bg);box-shadow:inset 0 0 0 1px var(--update-edge)
 }
-.commands button.upgrade:hover{background:color-mix(in srgb,var(--current) 92%,var(--sky))}
-.commands button.upgrade:active{filter:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--sky) 44%,transparent)}
-.commands button.upgrade:focus-visible{outline:2px solid var(--link);outline-offset:2px}
-.upgrade .ellipsis{position:relative;top:-.3em;font-family:"PingFang SC","Hiragino Sans GB",sans-serif}
+.dark .commands .upgrade{--update-bg:#1f3044;--update-edge:#2b4667}
+.commands .upgrade:enabled:hover{background:color-mix(in srgb,var(--update-bg) 92%,var(--sky))}
+.commands .upgrade:enabled:active{filter:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--sky) 44%,transparent)}
+.commands .upgrade:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+.commands .upgrade:disabled{opacity:1}
 .upgrade .spinner{display:inline-grid;width:12px;height:12px;place-items:center;position:relative;animation:permission-turn .8s steps(8,end) infinite}
 .upgrade .spinner b{position:absolute;border-radius:1px;width:1.5px;height:3.5px;transform:rotate(var(--spin)) translateY(-4px);opacity:var(--opacity);background:currentColor}
 .upgrade .spinner i{display:none}
@@ -517,32 +519,37 @@ function presentPopover(wide,html){
 }
 
 // Offline fixture. Only a fully verified and unpacked update is presented.
-let upgrade='',upgradeTimer;
+let upgrade='idle',upgradeTimer;
 function seedUpgrade(route){
  clearTimeout(upgradeTimer);
- upgrade=route==='menubar-ready-light'||route==='menubar-ready-dark'?'ready':''
+ upgrade=route==='menubar-ready-light'||route==='menubar-ready-dark'?'ready':'idle'
 }
-function upgradeButton(){
- if(!upgrade)return '';
- if(upgrade==='ready')return B('upgrade','点击重启更新至 SnapCat 1.1.0',
-   I('arrow.down.circle',14)+'更新 1.1.0','upgrade');
- return '<span class="upgrade" role="status">'+waitGlyph()+'<span>重启中<span class="ellipsis">…</span></span></span>'
+function installedVersion(){
+ return upgrade==='installed'?'v1.1.0':'v1.0.0'
+}
+function updateCommand(){
+ if(upgrade==='ready')return B('upgrade','重启更新至 SnapCat 1.1.0',I('arrow.down.circle',15),'upgrade');
+ if(upgrade==='restarting')return '<button class="upgrade" disabled aria-label="正在重启更新" aria-busy="true">'+waitGlyph()+'</button>';
+ return ''
 }
 function upgradeStage(stage){
  upgrade=stage;
- const control=$('.hub:not([inert]) .commands .upgrade');
- if(control)control.outerHTML=upgradeButton()
+ const commands=$('.hub:not([inert]) .commands');
+ if(!commands)return;
+ commands.querySelector('.installed-version').textContent=installedVersion();
+ const control=commands.querySelector('.upgrade');
+ if(control)control.outerHTML=updateCommand()
 }
 function startUpgrade(){
  if(upgrade!=='ready')return;
  upgradeStage('restarting');
- upgradeTimer=setTimeout(()=>upgradeStage(''),1200)
+ upgradeTimer=setTimeout(()=>upgradeStage('installed'),1200)
 }
 function menu(empty){
  empty=empty||missingFiles.size===files.length;
  emptyHub=empty;stopMonitoring();recorder=-1;intent=null;clearHandoff();
  const hero=(act,sym,name,k)=>B(act,name+' '+safe(k),I(sym,32)+'<span>'+name+'<span class="caps">'+Array.from(k,c=>'<kbd>'+safe(c)+'</kbd>').join('')+'</span></span>','hero');
- const cmd=(act,sym,name,k)=>B(act,name,I(sym,18)+name+'<kbd>'+k+'</kbd>','cmd');
+ const cmd=(act,sym,name,k)=>'<button class="cmd" data-act="'+act+'" aria-label="'+name+'" title="'+name+' '+k+'">'+I(sym,act==='quit'?14.5:15)+'</button>';
  const trail=prefs.path.split('/').filter(Boolean).slice(-2).map(folderName);
  const crumbs=trail.map((s,n)=>'<span class="'+(n===trail.length-1?'dir':'parent')+'">'+safe(s)+'</span>').join(I('chevron.right',10));
  const recent=([name,meta],n)=>`<article data-file="${n}" class="recent ${n===0?'peek':''}" aria-label="${name}">
@@ -554,7 +561,8 @@ function menu(empty){
  <h2>最近捕获</h2>
  ${empty?'<div class="empty">'+I('photo',30)+'<strong>暂无最近捕获</strong><span class="sub">保存的截图和录屏会显示在这里。</span></div>':'<div class="gallery">'+files.map((file,n)=>missingFiles.has(n)?'':recent(file,n)).join('')+'</div>'}
  <footer>${B('open','在 Finder 中打开 · '+safe(prefs.path),I('folder',18)+crumbs+'<span class="fill"></span>'+I('chevron.right',12),'folder')}
- <div class="row commands">${cmd('prefs','gearshape','偏好设置','⌘,')+upgradeButton()+cmd('quit','power','退出','⌘Q')}</div></footer>`);
+ <div class="row commands"><span class="installed-version" role="status">${installedVersion()}</span>
+ ${updateCommand()+cmd('prefs','gearshape','偏好设置','⌘,')+cmd('quit','power','退出','⌘Q')}</div></footer>`);
  const pop=$('.pop');
  pop.classList.toggle('pruned',missingFiles.size>0&&!empty);
  if(missingFiles.size){
