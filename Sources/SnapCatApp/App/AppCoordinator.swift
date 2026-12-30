@@ -14,13 +14,14 @@ public final class AppCoordinator: SnapCatAppActions {
     private let hotkeyManager: GlobalHotkeyManager
     private let snapshotService: ScreenSnapshotService
     private let recordingEngine: RecordingEngine
+    private let updateService: any UpdateServiceControlling
 
     // MARK: - UI Controllers
     private var statusBarController: StatusBarController?
     private let permissionTracker: PermissionTrackingPanelController
     private let onboardingController: ShortcutOnboardingWindowController
     private let toastController: FeedbackToastController
-    private let screenshotController: CaptureOverlayWindowController
+    private let screenshotController: any ScreenshotFlowControlling
     private let recordingFlowController: RecordingFlowController
 
     // MARK: - Lifecycle & Mutual Exclusion State
@@ -75,7 +76,12 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     public var updateState: UpdateButtonState {
-        .hidden
+        updateService.state
+    }
+
+    private var isRestartingForUpdate: Bool {
+        if case .restarting = updateState { return true }
+        return false
     }
 
     private var isScreenshotBusy: Bool {
@@ -86,7 +92,11 @@ public final class AppCoordinator: SnapCatAppActions {
         if isStartingRecording || isStoppingRecording || isFinalizingRecordingPostProcess {
             return true
         }
-        switch recordingEngine.snapshot.state {
+        return Self.isActiveRecordingState(recordingEngine.snapshot.state)
+    }
+
+    static func isActiveRecordingState(_ state: RecordingSessionState) -> Bool {
+        switch state {
         case .preparing, .countdown, .recording, .paused, .finalizing:
             return true
         case .idle, .error:
@@ -96,6 +106,10 @@ public final class AppCoordinator: SnapCatAppActions {
 
     private var isRecordingBusy: Bool {
         isRecordingSessionActive || recordingFlowController.isPrepActive
+    }
+
+    private func syncUpdateCaptureGuard() {
+        updateService.setCaptureGuard(active: isScreenshotBusy || isRecordingBusy, reason: nil)
     }
 
     // MARK: - Initialization
@@ -109,8 +123,9 @@ public final class AppCoordinator: SnapCatAppActions {
         permissionTracker: PermissionTrackingPanelController? = nil,
         onboardingController: ShortcutOnboardingWindowController? = nil,
         toastController: FeedbackToastController? = nil,
-        screenshotController: CaptureOverlayWindowController? = nil,
-        recordingFlowController: RecordingFlowController? = nil
+        screenshotController: (any ScreenshotFlowControlling)? = nil,
+        recordingFlowController: RecordingFlowController? = nil,
+        updateService: (any UpdateServiceControlling)? = nil
     ) {
         let resolvedSettings = settingsStore ?? SettingsStore()
         let resolvedPermissions = permissionService ?? PermissionService()
@@ -119,6 +134,7 @@ public final class AppCoordinator: SnapCatAppActions {
         self.hotkeyManager = hotkeyManager ?? GlobalHotkeyManager()
         self.snapshotService = snapshotService
         self.recordingEngine = recordingEngine ?? RecordingEngine()
+        self.updateService = updateService ?? SparkleSilentUpdater()
         self.permissionTracker = permissionTracker ?? PermissionTrackingPanelController()
         self.onboardingController = onboardingController ?? ShortcutOnboardingWindowController()
         self.toastController = toastController ?? FeedbackToastController()
@@ -176,6 +192,14 @@ public final class AppCoordinator: SnapCatAppActions {
         // 4. Create Status Bar Controller.
         statusBarController = StatusBarController(actions: self)
         statusBarController?.permissionTracker = permissionTracker
+        updateService.onStateChange = { [weak self] _ in
+            self?.statusBarController?.refreshContent()
+        }
+        updateService.onUserNotice = { [weak self] message in
+            self?.toastController.show(message: message, iconName: "info.circle", isError: false)
+        }
+        syncUpdateCaptureGuard()
+        updateService.start()
 
         // 5. Subscribe to app activation and audio device changes.
         registerNotificationObservers()
@@ -193,6 +217,9 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     public func shutdown() {
+        updateService.onStateChange = nil
+        updateService.onUserNotice = nil
+        updateService.shutdown()
         stopPermissionPolling()
         removeNotificationObservers()
 
@@ -277,7 +304,7 @@ public final class AppCoordinator: SnapCatAppActions {
     // MARK: - Capture Entrypoints
 
     public func startScreenshotFlow() {
-        guard !isHandlingQuit, !isApprovedToTerminate, !isScreenshotBusy, !isRecordingBusy else {
+        guard !isRestartingForUpdate, !isHandlingQuit, !isApprovedToTerminate, !isScreenshotBusy, !isRecordingBusy else {
             return
         }
 
@@ -287,12 +314,14 @@ public final class AppCoordinator: SnapCatAppActions {
 
         statusBarController?.closePopover()
         isPreparingScreenshot = true
+        syncUpdateCaptureGuard()
 
         let defaultSaveDir = settings.defaultOutputDirectoryURL
         let service = snapshotService
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.syncUpdateCaptureGuard() }
             do {
                 let snapshots = try await service.captureAllDisplays()
                 let windows = service.discoverVisibleWindows()
@@ -322,7 +351,7 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     public func startRecordingPrepFlow() {
-        guard !isHandlingQuit, !isApprovedToTerminate else {
+        guard !isRestartingForUpdate, !isHandlingQuit, !isApprovedToTerminate else {
             return
         }
         if isRecordingSessionActive {
@@ -356,10 +385,11 @@ public final class AppCoordinator: SnapCatAppActions {
             onStartRecording: { [weak self] config in
                 self?.beginRecording(with: config)
             },
-            onCancel: {
-                // Silent return to idle.
+            onCancel: { [weak self] in
+                self?.syncUpdateCaptureGuard()
             }
         )
+        syncUpdateCaptureGuard()
     }
 
     public func openPreferences(tab: WorkbenchTab) {
@@ -728,7 +758,10 @@ public final class AppCoordinator: SnapCatAppActions {
 
     // MARK: - App Lifecycle
 
-    public func triggerRestartToUpdate() {}
+    public func triggerRestartToUpdate() {
+        syncUpdateCaptureGuard()
+        updateService.triggerRestartToUpdate()
+    }
 
     public func requestQuit() {
         if isApprovedToTerminate {
@@ -778,7 +811,8 @@ public final class AppCoordinator: SnapCatAppActions {
     // MARK: - Private: Recording Flow Helpers
 
     private func beginRecording(with rawConfig: RecordingSessionConfig) {
-        guard !isRecordingSessionActive, !isScreenshotBusy else {
+        guard !isRestartingForUpdate, !isRecordingSessionActive, !isScreenshotBusy else {
+            syncUpdateCaptureGuard()
             return
         }
 
@@ -793,6 +827,7 @@ public final class AppCoordinator: SnapCatAppActions {
         startingRecordingSessionID = sessionID
         activeRecordingConfig = config
         isStartingRecording = true
+        syncUpdateCaptureGuard()
 
         let outputDirectory = config.outputDirectory
         Task { @MainActor [weak self] in
@@ -802,6 +837,7 @@ public final class AppCoordinator: SnapCatAppActions {
                 if self.startingRecordingSessionID == sessionID {
                     self.startingRecordingSessionID = nil
                     self.isStartingRecording = false
+                    self.syncUpdateCaptureGuard()
                     self.resumeStartWaiters()
                 }
             }
@@ -853,6 +889,7 @@ public final class AppCoordinator: SnapCatAppActions {
         let targetConfig = activeRecordingConfig
         let elapsedBeforeFinish = recordingEngine.snapshot.elapsedSeconds
         isStoppingRecording = true
+        syncUpdateCaptureGuard()
 
         do {
             let savedURL = try await recordingEngine.stopRecording()
@@ -898,6 +935,8 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     private func handleRecordingSnapshotChange(_ snapshot: RecordingSessionSnapshot) {
+        // Include any post-processing claimed synchronously by a terminal snapshot.
+        defer { syncUpdateCaptureGuard() }
         let prev = previousRecordingState
         previousRecordingState = snapshot.state
 
@@ -960,6 +999,7 @@ public final class AppCoordinator: SnapCatAppActions {
         }
         handledTerminalSessionID = sessionID
         isFinalizingRecordingPostProcess = true
+        syncUpdateCaptureGuard()
         activeRecordingPostProcessSessionID = sessionID
 
         let finishPostProcess: @MainActor () -> Void = { [weak self] in
@@ -970,6 +1010,7 @@ public final class AppCoordinator: SnapCatAppActions {
                 self.isFinalizingRecordingPostProcess = false
                 self.activeRecordingPostProcessTask = nil
             }
+            self.syncUpdateCaptureGuard()
             self.resumeQuitWaiters()
         }
 
@@ -1130,6 +1171,7 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     func handleScreenshotOutcome(_ outcome: ScreenshotFlowOutcome) {
+        syncUpdateCaptureGuard()
         switch outcome {
         case .copiedToClipboard:
             showScreenshotFeedback("截图已复制（自动保存失败）", nil)

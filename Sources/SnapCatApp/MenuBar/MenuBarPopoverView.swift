@@ -84,6 +84,7 @@ public final class MenuBarPopoverState {
         }
     }
     public var recordingSnapshot: RecordingSessionSnapshot
+    public var updateState: UpdateButtonState
     public var availableMicrophones: [AudioInputDevice]
     public var isScreenRowDetached: Bool = false {
         didSet {
@@ -106,7 +107,8 @@ public final class MenuBarPopoverState {
         recentCaptures: [RecentCaptureItem],
         permissions: PermissionSnapshot,
         recordingSnapshot: RecordingSessionSnapshot,
-        availableMicrophones: [AudioInputDevice]
+        availableMicrophones: [AudioInputDevice],
+        updateState: UpdateButtonState = .hidden
     ) {
         self.expandedTab = expandedTab
         self.settings = settings
@@ -114,6 +116,7 @@ public final class MenuBarPopoverState {
         self.permissions = permissions
         self.recordingSnapshot = recordingSnapshot
         self.availableMicrophones = availableMicrophones
+        self.updateState = updateState
     }
 
     fileprivate func recordHeight(_ height: CGFloat, for tab: WorkbenchTab) {
@@ -781,8 +784,8 @@ public struct MenuBarPopoverView: View {
             Rectangle().fill(palette.divider).frame(height: palette.pixel)
                 .frame(height: 1, alignment: .top)
 
-            // 44pt bottom action bar: 偏好设置 ⌘,   退出 ⌘Q
-            HStack {
+            // Keep both outer actions anchored as the update button appears.
+            HStack(spacing: 0) {
                 Button {
                     onRequestOpenSettings(.general)
                 } label: {
@@ -803,8 +806,14 @@ public struct MenuBarPopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(SubtleRowButtonStyle())
+                .layoutPriority(1)
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                if state.updateState.isVisible {
+                    FooterUpdateButton(state: state.updateState, restart: actions.triggerRestartToUpdate)
+                    Spacer(minLength: 4)
+                }
 
                 Button {
                     actions.requestQuit()
@@ -826,6 +835,7 @@ public struct MenuBarPopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(SubtleRowButtonStyle())
+                .layoutPriority(1)
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
@@ -1339,6 +1349,66 @@ private struct TilePressStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed && !palette.reduceMotion ? 0.985 : 1)
             .opacity(configuration.isPressed ? 0.86 : 1)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+struct FooterUpdateButton: View {
+    let state: UpdateButtonState
+    let restart: () -> Void
+    @Environment(\.popoverAppearance) private var palette
+
+    var body: some View {
+        Button(action: restart) {
+            HStack(spacing: 4) {
+                if state.isInteractive {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 13))
+                } else if palette.reduceMotion {
+                    Image(systemName: "clock")
+                        .font(.system(size: 12))
+                } else {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 12, height: 12)
+                }
+                Text(state.buttonTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 5)
+            .frame(minWidth: 88)
+            .frame(height: 25)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FooterUpdateStyle())
+        .disabled(!state.isInteractive)
+        .help(state.helpText)
+        .accessibilityLabel(state.accessibilityLabel)
+    }
+}
+
+private struct FooterUpdateStyle: ButtonStyle {
+    @Environment(\.popoverAppearance) private var palette
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let ink = palette.color(palette.dark ? 0x60A5FA : 0x1458C2)
+        let border = palette.solid ? ink : palette.color(palette.dark ? 0x2B4667 : 0xC7E0FF)
+        let highlighted = isEnabled && hovered
+        let fill = palette.dark
+            ? palette.color(highlighted ? 0x253A51 : 0x1F3044)
+            : palette.color(highlighted ? 0xE2EFFF : 0xEDF5FF)
+        return configuration.label
+            .foregroundStyle(ink)
+            .tint(ink)
+            .background(shape.fill(fill))
+            .overlay { shape.strokeBorder(configuration.isPressed ? ink : border, lineWidth: palette.pixel) }
+            .onHover { hovered = $0 }
+            .scaleEffect(configuration.isPressed && !palette.reduceMotion ? 0.98 : 1)
+            .animation(palette.reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
 
