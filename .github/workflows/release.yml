@@ -40,8 +40,8 @@ concurrency:
 
 jobs:
   release:
-    name: Build, Sign & Publish SnapCat (macOS 15)
-    runs-on: macos-15
+    name: Build, Sign & Publish SnapCat (macOS 26)
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
@@ -139,9 +139,9 @@ jobs:
             .build/artifacts
             .build/sparkle-tools
             ~/Library/Caches/org.swift.swiftpm
-          key: release-macos15-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          key: release-macos26-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
-            release-macos15-
+            release-macos26-
 
       - name: Run pre-release test gate
         run: |

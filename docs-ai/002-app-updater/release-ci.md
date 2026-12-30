@@ -1,6 +1,6 @@
 # GitHub 托管 macOS Runner 自动打包与发版手册
 
-本仓库已配置两套基于 GitHub 托管 Apple Silicon Runner（`macos-15`）的工作流：
+本仓库已配置两套基于 GitHub 托管 Apple Silicon Runner（`macos-26`）的工作流：
 
 1. **`.github/workflows/ci.yml`**（免密钥持续集成）：推送 `main` 或提 PR 时自动运行 `swift test`、发版脚本单测与无签名 Release 构建验证，并上传 `SnapCat-ci-unsigned.zip` 供快速试装。
 2. **`.github/workflows/release.yml`**（自动签名打包与 Sparkle 发版）：推送 `v*` tag（如 `v1.0.0`）或在 Actions 页面手动点击 **Run workflow** 触发，自动执行单测门禁，分别构建 Apple Silicon (`arm64`) 与 Intel (`x86_64`) 独立产物，完成 Developer ID 签名、DMG 镜像制作与校验、可选 Apple 公证、`ditto` 归档、Sparkle EdDSA 签名与双架构 `appcast.xml` 生成，并一次性发布 5 个资产到 GitHub Releases（`SnapCat-<ver>-arm64.dmg`、`SnapCat-<ver>-x86_64.dmg`、`SnapCat-<ver>-arm64.zip`、`SnapCat-<ver>-x86_64.zip`、`appcast.xml`）。
