@@ -65,7 +65,8 @@ public final class StatusBarController: NSObject {
             recentCaptures: actions.recentCaptures,
             permissions: actions.permissions,
             recordingSnapshot: actions.recordingSnapshot,
-            availableMicrophones: actions.availableMicrophones
+            availableMicrophones: actions.availableMicrophones,
+            updateState: actions.updateState
         )
         super.init()
 
@@ -163,6 +164,7 @@ public final class StatusBarController: NSObject {
         state.permissions = actions.permissions
         state.recordingSnapshot = actions.recordingSnapshot
         state.availableMicrophones = actions.availableMicrophones
+        state.updateState = actions.updateState
 
         updateStatusButtonAppearance(for: actions.recordingSnapshot)
     }
