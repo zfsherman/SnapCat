@@ -36,5 +36,15 @@
 	<string>SnapCat 仅在您开启麦克风开关时采集本地人声并与录屏混音。</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>SnapCat 需要屏幕与系统音频录制权限以提供截图、窗口识别与带本地音频的高清录屏功能。</string>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/zfsherman/SnapCat/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>XerS5Fg11E1OuEmgku4oqEMtzZrS6f7rLJHNypdq6jc=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 </dict>
 </plist>

@@ -17,6 +17,9 @@ let package = Package(
             targets: ["SnapCatApp"]
         )
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.2")
+    ],
     targets: [
         .target(
             name: "SnapCatCore",
@@ -35,7 +38,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "SnapCatApp",
-            dependencies: ["SnapCatCore"],
+            dependencies: [
+                "SnapCatCore",
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
             path: "Sources/SnapCatApp",
             resources: [
                 .copy("Resources/BrandIcon.png")

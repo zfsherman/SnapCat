@@ -23,6 +23,19 @@ public enum ShortcutOnboardingOutcome: Equatable, Sendable {
     case capture(CaptureKind)
 }
 
+/// Silent background updater service contract owned by AppCoordinator.
+@MainActor
+public protocol UpdateServiceControlling: AnyObject {
+    var state: UpdateButtonState { get }
+    var onStateChange: ((UpdateButtonState) -> Void)? { get set }
+    var onUserNotice: ((String) -> Void)? { get set }
+
+    func start()
+    func shutdown()
+    func triggerRestartToUpdate()
+    func setCaptureGuard(active: Bool, reason: String?)
+}
+
 /// Actions dispatched by UI surfaces (S4, S5, S6) up to AppCoordinator (S7).
 @MainActor
 public protocol SnapCatAppActions: AnyObject {
@@ -31,6 +44,7 @@ public protocol SnapCatAppActions: AnyObject {
     var permissions: PermissionSnapshot { get }
     var recordingSnapshot: RecordingSessionSnapshot { get }
     var availableMicrophones: [AudioInputDevice] { get }
+    var updateState: UpdateButtonState { get }
 
     // Capture Entrypoints
     func startScreenshotFlow()
@@ -64,7 +78,8 @@ public protocol SnapCatAppActions: AnyObject {
     func refreshPermissionsNow()
     func completeShortcutOnboarding(_ outcome: ShortcutOnboardingOutcome)
 
-    // App Lifecycle
+    // App Lifecycle & Updates
+    func triggerRestartToUpdate()
     func requestQuit()
 }
 

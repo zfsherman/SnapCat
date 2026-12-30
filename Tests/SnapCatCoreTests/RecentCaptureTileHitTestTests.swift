@@ -14,6 +14,7 @@ final class RecentCaptureTileHitTestTests: XCTestCase {
         var permissions: PermissionSnapshot = PermissionSnapshot(screenRecording: .granted, microphone: .granted)
         var recordingSnapshot: RecordingSessionSnapshot = RecordingSessionSnapshot()
         var availableMicrophones: [AudioInputDevice] = []
+        var updateState: UpdateButtonState = .hidden
 
         var screenshotStarts = 0
         var recordingStarts = 0
@@ -43,6 +44,7 @@ final class RecentCaptureTileHitTestTests: XCTestCase {
         func cancelPendingPermissionFlow() {}
         func refreshPermissionsNow() {}
         func completeShortcutOnboarding(_ outcome: ShortcutOnboardingOutcome) {}
+        func triggerRestartToUpdate() {}
         func requestQuit() {}
     }
 

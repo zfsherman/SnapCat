@@ -74,6 +74,10 @@ public final class AppCoordinator: SnapCatAppActions {
         recordingEngine.snapshot
     }
 
+    public var updateState: UpdateButtonState {
+        .hidden
+    }
+
     private var isScreenshotBusy: Bool {
         isPreparingScreenshot || screenshotController.isActive
     }
@@ -723,6 +727,8 @@ public final class AppCoordinator: SnapCatAppActions {
     }
 
     // MARK: - App Lifecycle
+
+    public func triggerRestartToUpdate() {}
 
     public func requestQuit() {
         if isApprovedToTerminate {
