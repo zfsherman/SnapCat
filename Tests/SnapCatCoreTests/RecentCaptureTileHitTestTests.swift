@@ -129,6 +129,10 @@ final class RecentCaptureTileHitTestTests: XCTestCase {
     }
 
     func testInterruptiblePanelPresentation() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["CI"] == "true",
+            "Headless CI runners have no display VSync / CADisplayLink tick"
+        )
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let actions = MockActions()
@@ -698,6 +702,10 @@ extension RecentCaptureTileHitTestTests {
     }
 
     func testRecordingMotionInPopover() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["CI"] == "true",
+            "Headless CI runners have no display VSync for SwiftUI intermediate animation frames"
+        )
         _ = NSApplication.shared
         let actions = MockActions()
         let state = MenuBarPopoverState(
