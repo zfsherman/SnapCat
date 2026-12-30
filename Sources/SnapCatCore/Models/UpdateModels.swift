@@ -9,6 +9,14 @@ public enum UpdateButtonState: Equatable, Hashable, Sendable {
     case readyToRestart(version: String)
     case restarting(version: String)
 
+    public static func currentVersionLabel(bundle: Bundle = .main) -> String {
+        guard let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return "v1.0.0"
+        }
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "v1.0.0" : "v\(trimmed)"
+    }
+
     public var isVisible: Bool {
         switch self {
         case .hidden:

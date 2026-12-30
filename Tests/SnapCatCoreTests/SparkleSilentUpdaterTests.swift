@@ -347,18 +347,41 @@ final class SparkleSilentUpdaterTests: XCTestCase {
         XCTAssertEqual(service.state, .hidden)
     }
 
-    func testFooterStateDoesNotChangeMeasuredPopoverSize() {
+    func testFooterStateDoesNotChangeMeasuredPopoverSize() throws {
         _ = NSApplication.shared
         let actions = AppCoordinator(permissionService: permissions())
         let state = MenuBarPopoverState(settings: AppSettings(), recentCaptures: [], permissions: actions.permissions,
-                                        recordingSnapshot: RecordingSessionSnapshot(), availableMicrophones: [])
+                                        recordingSnapshot: RecordingSessionSnapshot(), availableMicrophones: [],
+                                        appVersionLabel: "v2.3.4")
         state.displayOptions.reduceMotion = true
         let canvas = PopoverCanvasLayout(buttonRect: CGRect(x: 500, y: 880, width: 28, height: 22),
                                          visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875))
-        let hosting = NSHostingView(rootView: MenuBarPopoverView(
+        let menu = MenuBarPopoverView(
             state: state, actions: actions, canvas: canvas, onCardChanged: { _ in },
             onRequestCollapse: {}, onRequestSwitchTab: { _ in }, onRequestOpenSettings: { _ in }
-        ))
+        )
+        func renderFooter() throws -> NSBitmapImageRep {
+            let renderer = ImageRenderer(content: menu.footerActions.frame(width: 368))
+            renderer.scale = 2
+            let pixels = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            XCTAssertEqual(pixels.pixelsHigh, 88)
+            return pixels
+        }
+        let labeled = try renderFooter()
+        state.appVersionLabel = ""
+        let blank = try renderFooter()
+        // Only the left version label should change when clearing the injected version.
+        func differs(in columns: Range<Int>) -> Bool {
+            columns.contains { x in
+                (0..<88).contains { y in labeled.colorAt(x: x, y: y) != blank.colorAt(x: x, y: y) }
+            }
+        }
+        XCTAssertFalse(differs(in: 0..<32))
+        XCTAssertTrue(differs(in: 32..<150))
+        XCTAssertFalse(differs(in: 540..<736))
+        state.appVersionLabel = "v2.3.4"
+
+        let hosting = NSHostingView(rootView: menu)
         hosting.sizingOptions = []
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: canvas.frame.size),
                             styleMask: [.borderless], backing: .buffered, defer: false)
@@ -383,6 +406,17 @@ final class SparkleSilentUpdaterTests: XCTestCase {
         }
     }
 
+    func testFooterSettingsAndQuitButtonSizes() throws {
+        _ = NSApplication.shared
+        for (symbol, size): (String, CGFloat) in [("gearshape", 15), ("power", 14.5)] {
+            let renderer = ImageRenderer(content: FooterIconButton(symbol: symbol, size: size, action: {}))
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.cgImage)
+            XCTAssertEqual(image.width, 56, symbol)
+            XCTAssertEqual(image.height, 56, symbol)
+        }
+    }
+
     func testFooterButtonKeepsCompactOpaqueSurfaceInBothAppearances() throws {
         _ = NSApplication.shared
         for dark in [false, true] {
@@ -395,8 +429,8 @@ final class SparkleSilentUpdaterTests: XCTestCase {
                         .environment(\.displayScale, 2))
                     renderer.scale = 2
                     let pixels = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
-                    XCTAssertEqual(pixels.pixelsWide, 176)
-                    XCTAssertEqual(pixels.pixelsHigh, 50)
+                    XCTAssertEqual(pixels.pixelsWide, 56)
+                    XCTAssertEqual(pixels.pixelsHigh, 56)
                     XCTAssertEqual(pixels.colorAt(x: 0, y: 0)?.alphaComponent, 0)
                     // ImageRenderer already produced sRGB samples. NSBitmapImageRep
                     // labels colorAt results as calibrated RGB, so read the channels directly.

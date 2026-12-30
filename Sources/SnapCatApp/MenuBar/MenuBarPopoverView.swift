@@ -85,6 +85,7 @@ public final class MenuBarPopoverState {
     }
     public var recordingSnapshot: RecordingSessionSnapshot
     public var updateState: UpdateButtonState
+    public var appVersionLabel: String
     public var availableMicrophones: [AudioInputDevice]
     public var isScreenRowDetached: Bool = false {
         didSet {
@@ -108,7 +109,8 @@ public final class MenuBarPopoverState {
         permissions: PermissionSnapshot,
         recordingSnapshot: RecordingSessionSnapshot,
         availableMicrophones: [AudioInputDevice],
-        updateState: UpdateButtonState = .hidden
+        updateState: UpdateButtonState = .hidden,
+        appVersionLabel: String = UpdateButtonState.currentVersionLabel()
     ) {
         self.expandedTab = expandedTab
         self.settings = settings
@@ -117,6 +119,7 @@ public final class MenuBarPopoverState {
         self.recordingSnapshot = recordingSnapshot
         self.availableMicrophones = availableMicrophones
         self.updateState = updateState
+        self.appVersionLabel = appVersionLabel
     }
 
     fileprivate func recordHeight(_ height: CGFloat, for tab: WorkbenchTab) {
@@ -784,63 +787,40 @@ public struct MenuBarPopoverView: View {
             Rectangle().fill(palette.divider).frame(height: palette.pixel)
                 .frame(height: 1, alignment: .top)
 
-            // Keep both outer actions anchored as the update button appears.
-            HStack(spacing: 0) {
-                Button {
-                    onRequestOpenSettings(.general)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 15, weight: .regular))
-                            .foregroundStyle(palette.secondary)
-                        Text("偏好设置")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(SnapCatTokens.primaryInk)
-                        Text("⌘,")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.secondary)
-                            .padding(.leading, 2)
-                    }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SubtleRowButtonStyle())
-                .layoutPriority(1)
+            footerActions
+        }
+    }
 
-                Spacer(minLength: 4)
+    var footerActions: some View {
+        HStack(spacing: 0) {
+            Text(state.appVersionLabel)
+                .font(.system(size: 12, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(palette.secondary)
+                .lineLimit(1)
 
+            Spacer(minLength: 6)
+
+            HStack(spacing: 6) {
                 if state.updateState.isVisible {
                     FooterUpdateButton(state: state.updateState, restart: actions.triggerRestartToUpdate)
-                    Spacer(minLength: 4)
                 }
+                FooterIconButton(symbol: "gearshape", size: 15) {
+                    onRequestOpenSettings(.general)
+                }
+                .help("偏好设置 ⌘,")
+                .accessibilityLabel("偏好设置")
 
-                Button {
-                    actions.requestQuit()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "power")
-                            .font(.system(size: 14, weight: .regular))
-                            .foregroundStyle(palette.secondary)
-                        Text("退出")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(SnapCatTokens.primaryInk)
-                        Text("⌘Q")
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.secondary)
-                            .padding(.leading, 2)
-                    }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SubtleRowButtonStyle())
-                .layoutPriority(1)
+                FooterIconButton(symbol: "power", size: 14.5, action: actions.requestQuit)
+                    .help("退出 ⌘Q")
+                    .accessibilityLabel("退出")
             }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
-            .background(palette.footer)
+            .fixedSize()
         }
+        .padding(.leading, 16)
+        .padding(.trailing, 14)
+        .frame(height: 44)
+        .background(palette.footer)
     }
 
     // MARK: - Inline Settings Workbench Shell (520pt wide)
@@ -1352,6 +1332,30 @@ private struct TilePressStyle: ButtonStyle {
     }
 }
 
+struct FooterIconButton: View {
+    let symbol: String
+    let size: CGFloat
+    let action: () -> Void
+    @Environment(\.popoverAppearance) private var palette
+    @FocusState private var focused: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(palette.secondary)
+                .frame(width: 28, height: 28)
+                .background(hovered || focused ? palette.hover : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(SubtleRowButtonStyle())
+        .focused($focused)
+        .onHover { hovered = $0 }
+    }
+}
+
 struct FooterUpdateButton: View {
     let state: UpdateButtonState
     let restart: () -> Void
@@ -1359,10 +1363,10 @@ struct FooterUpdateButton: View {
 
     var body: some View {
         Button(action: restart) {
-            HStack(spacing: 4) {
+            Group {
                 if state.isInteractive {
                     Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 13))
+                        .font(.system(size: 15))
                 } else if palette.reduceMotion {
                     Image(systemName: "clock")
                         .font(.system(size: 12))
@@ -1371,14 +1375,8 @@ struct FooterUpdateButton: View {
                         .controlSize(.mini)
                         .frame(width: 12, height: 12)
                 }
-                Text(state.buttonTitle)
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
-                    .lineLimit(1)
             }
-            .padding(.horizontal, 5)
-            .frame(minWidth: 88)
-            .frame(height: 25)
+            .frame(width: 28, height: 28)
             .contentShape(Rectangle())
         }
         .buttonStyle(FooterUpdateStyle())
@@ -1394,7 +1392,7 @@ private struct FooterUpdateStyle: ButtonStyle {
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         let ink = palette.color(palette.dark ? 0x60A5FA : 0x1458C2)
         let border = palette.solid ? ink : palette.color(palette.dark ? 0x2B4667 : 0xC7E0FF)
         let highlighted = isEnabled && hovered

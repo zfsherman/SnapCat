@@ -2,6 +2,20 @@ import XCTest
 @testable import SnapCatCore
 
 final class UpdateModelsTests: XCTestCase {
+    func testCurrentVersionLabelTrimsAndFallsBack() throws {
+        for (version, expected): (String?, String) in [("  2.3.4\n", "v2.3.4"), (" \t\n", "v1.0.0"), (nil, "v1.0.0")] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).bundle")
+            let contents = url.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: url) }
+            var info = ["CFBundleIdentifier": "test.snapcat.\(UUID())"]
+            info["CFBundleShortVersionString"] = version
+            try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
+            let bundle = try XCTUnwrap(Bundle(url: url))
+            XCTAssertEqual(UpdateButtonState.currentVersionLabel(bundle: bundle), expected)
+        }
+    }
+
     func testHiddenStateProperties() {
         let state = UpdateButtonState.hidden
         XCTAssertFalse(state.isVisible)
