@@ -1,0 +1,260 @@
+name: Release (macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（semver，例如 1.0.1，不含 v 前缀）"
+        required: true
+        type: string
+      build:
+        description: "构建号（正整数；留空则自动递增）"
+        required: false
+        default: ""
+        type: string
+      notes:
+        description: "更新说明（留空使用默认文案）"
+        required: false
+        default: ""
+        type: string
+      skip_notarize:
+        description: "跳过 Apple 公证（勾选后仅签名不公证）"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "演练模式（完整构建签名并上传 Artifact，但不创建 GitHub Release）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Sign & Publish SnapCat (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release parameters
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          INPUT_SKIP_NOTARIZE: ${{ inputs.skip_notarize }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION="${REF_NAME#v}"
+            BUILD=""
+            NOTES=""
+            SKIP_NOTARIZE="false"
+            DRY_RUN="false"
+          else
+            VERSION="${INPUT_VERSION#v}"
+            BUILD="${INPUT_BUILD}"
+            NOTES="${INPUT_NOTES}"
+            SKIP_NOTARIZE="${INPUT_SKIP_NOTARIZE}"
+            DRY_RUN="${INPUT_DRY_RUN}"
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::版本号格式非法（需为 semver，例如 1.0.1）: $VERSION"
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+          echo "skip_notarize=${SKIP_NOTARIZE}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "notes<<__SNAPCAT_NOTES_EOF__"
+            printf '%s\n' "$NOTES"
+            echo "__SNAPCAT_NOTES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate required signing secrets
+        id: secrets_check
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          SKIP_NOTARIZE: ${{ steps.meta.outputs.skip_notarize }}
+        run: |
+          MISSING=()
+          [[ -n "$MACOS_CERT_P12_BASE64" ]] || MISSING+=("MACOS_CERT_P12_BASE64")
+          [[ -n "$MACOS_CERT_PASSWORD" ]] || MISSING+=("MACOS_CERT_PASSWORD")
+          [[ -n "$SPARKLE_ED_PRIVATE_KEY" ]] || MISSING+=("SPARKLE_ED_PRIVATE_KEY")
+
+          if [[ "${#MISSING[@]}" -gt 0 ]]; then
+            echo "::error::缺少必需的 GitHub Actions Secrets: ${MISSING[*]}。请先按 docs-ai/002-app-updater/release-ci.md 完成配置。"
+            exit 1
+          fi
+
+          if [[ "$SKIP_NOTARIZE" == "true" ]]; then
+            echo "use_notarize=false" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            echo "use_notarize=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::未配置 APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD，本次将跳过 Apple 公证（--skip-notarize）。配置后将自动启用公证与 staple。"
+            echo "use_notarize=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache SwiftPM & Sparkle CLI tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/checkouts
+            .build/artifacts
+            .build/sparkle-tools
+            ~/Library/Caches/org.swift.swiftpm
+          key: release-macos15-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            release-macos15-
+
+      - name: Run pre-release test gate
+        run: |
+          swift test
+          python3 -m unittest discover -s scripts/tests -v
+          bash -n scripts/release.sh
+
+      - name: Import Developer ID certificate into ephemeral keychain
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          USE_NOTARIZE: ${{ steps.secrets_check.outputs.use_notarize }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/snapcat-build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -P "$MACOS_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          if [[ "$USE_NOTARIZE" == "true" ]]; then
+            TEAM_ID="${APPLE_TEAM_ID:-56G4374H4G}"
+            xcrun notarytool store-credentials "snapcat-notary" \
+              --keychain "$KEYCHAIN_PATH" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD"
+          fi
+
+      - name: Build, sign, generate appcast & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          USE_NOTARIZE: ${{ steps.secrets_check.outputs.use_notarize }}
+          REPO: ${{ github.repository }}
+        run: |
+          ED_KEY_FILE="${RUNNER_TEMP}/sparkle-ed25519.key"
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$ED_KEY_FILE"
+          chmod 600 "$ED_KEY_FILE"
+
+          ARGS=(
+            --version "$VERSION"
+            --repo "$REPO"
+            --ed-key-file "$ED_KEY_FILE"
+            --allow-existing-tag
+            --no-bump-project-yml
+          )
+
+          if [[ -n "$BUILD" ]]; then
+            ARGS+=(--build "$BUILD")
+          fi
+
+          if [[ -n "$NOTES" ]]; then
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.txt"
+            printf '%s' "$NOTES" > "$NOTES_FILE"
+            ARGS+=(--notes-file "$NOTES_FILE")
+          fi
+
+          if [[ "$USE_NOTARIZE" == "true" ]]; then
+            ARGS+=(
+              --notary-profile "snapcat-notary"
+              --notary-keychain "${RUNNER_TEMP}/snapcat-build.keychain-db"
+            )
+          else
+            ARGS+=(--skip-notarize)
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          fi
+
+          ./scripts/release.sh "${ARGS[@]}"
+
+          {
+            echo "## SnapCat ${VERSION} 自动打包结果"
+            echo "- 模式: $([[ "$DRY_RUN" == "true" ]] && echo 'Dry-run（未发布 Release）' || echo '正式发布')"
+            echo "- 公证: $([[ "$USE_NOTARIZE" == "true" ]] && echo '已启用 Apple Notary + Staple' || echo '已跳过')"
+            echo "- 产物目录: \`.build/release/${VERSION}/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapCat-release-${{ steps.meta.outputs.version }}
+          path: |
+            .build/release/${{ steps.meta.outputs.version }}/SnapCat-${{ steps.meta.outputs.version }}.zip
+            .build/release/${{ steps.meta.outputs.version }}/appcast.xml
+          retention-days: 30
+
+      - name: Clean up ephemeral signing credentials
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}/sparkle-ed25519.key" "${RUNNER_TEMP}/release-notes.txt"
+          security delete-keychain "${RUNNER_TEMP}/snapcat-build.keychain-db" 2>/dev/null || true

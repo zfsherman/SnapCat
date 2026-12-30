@@ -678,6 +678,102 @@ exit 1
         self.assertIn("HTTP 404", res.stderr)
         self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
 
+    def test_ci_flags_ed_key_file_no_bump_and_auto_build(self) -> None:
+        # Derive a deterministic Ed25519 keypair via CryptoKit in temp dir (no keychain access).
+        seed = bytes([0x33] * 32)
+        seed_b64 = base64.b64encode(seed).decode("ascii")
+        ed_key_file = os.path.join(self.tmpdir.name, "test-ed25519.key")
+        with open(ed_key_file, "w", encoding="utf-8") as fh:
+            fh.write(seed_b64)
+
+        derived_pub = subprocess.check_output(
+            [
+                "swift",
+                "-",
+                ed_key_file,
+            ],
+            input=(
+                "import CryptoKit\n"
+                "import Foundation\n"
+                "let t = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)\n"
+                "let k = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(base64Encoded: t)!)\n"
+                "print(k.publicKey.rawRepresentation.base64EncodedString())\n"
+            ),
+            text=True,
+        ).strip()
+
+        # Mismatched key against real Info.plist SUPublicEDKey must fail before build.
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[]'; exit 0 ;;
+esac
+exit 1
+"""
+        )
+        bad_res = self._run_release(
+            ["--version", "1.2.0", "--ed-key-file", ed_key_file, "--skip-notarize", "--no-bump-project-yml"]
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("Sparkle 公钥不匹配", bad_res.stderr)
+
+        # Update isolated repo Info.plist SUPublicEDKey to match our test key.
+        isolated_plist = os.path.join(self.fake_repo, "Resources", "Info.plist")
+        subprocess.check_call(
+            ["/usr/libexec/PlistBuddy", "-c", f"Set :SUPublicEDKey {derived_pub}", isolated_plist]
+        )
+
+        # Online appcast has build 5; omitting --build must auto-bump to 6 and --no-bump-project-yml must not touch project.yml.
+        live_path = self._make_valid_appcast_file(build="5")
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list") echo '[{"tagName":"v1.2.0"}]'; exit 0 ;;
+esac
+exit 1
+"""
+        )
+        self._write_fake_curl(
+            f"""#!/usr/bin/env bash
+out=''
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+cp "{live_path}" "$out"
+printf '200'
+"""
+        )
+        project_yml_path = os.path.join(self.fake_repo, "project.yml")
+        with open(project_yml_path, "rb") as fh:
+            before_project_yml = fh.read()
+
+        ok_res = self._run_release(
+            [
+                "--version",
+                "1.3.0",
+                "--ed-key-file",
+                ed_key_file,
+                "--allow-existing-tag",
+                "--no-bump-project-yml",
+                "--skip-notarize",
+            ]
+        )
+        self.assertEqual(ok_res.returncode, 98, msg=ok_res.stderr)
+        self.assertIn("EdDSA 公钥校验通过（--ed-key-file）", ok_res.stdout)
+        self.assertIn("自动递增为线上最高 build + 1 -> 6", ok_res.stdout)
+        self.assertIn("SENTINEL_XCODEGEN_CALLED", ok_res.stderr)
+        with open(project_yml_path, "rb") as fh:
+            self.assertEqual(fh.read(), before_project_yml)
+
 
 if __name__ == "__main__":
     unittest.main()

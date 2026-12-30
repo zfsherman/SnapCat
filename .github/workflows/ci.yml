@@ -1,0 +1,82 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/checkouts
+            .build/artifacts
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-macos15-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            spm-macos15-
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Run release script unit tests & lint
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          bash -n scripts/release.sh
+
+      - name: Generate Xcode project & build unsigned Release app
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project SnapCat.xcodeproj \
+            -scheme SnapCat \
+            -configuration Release \
+            -derivedDataPath .build/CIDerivedData \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Verify embedded Sparkle.framework & archive unsigned build
+        run: |
+          APP_PATH=".build/CIDerivedData/Build/Products/Release/SnapCat.app"
+          test -d "$APP_PATH/Contents/Frameworks/Sparkle.framework"
+          mkdir -p .build/ci-artifacts
+          ditto -c -k --keepParent "$APP_PATH" ".build/ci-artifacts/SnapCat-ci-unsigned.zip"
+
+      - name: Upload unsigned CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapCat-ci-unsigned-${{ github.run_number }}
+          path: .build/ci-artifacts/SnapCat-ci-unsigned.zip
+          retention-days: 7

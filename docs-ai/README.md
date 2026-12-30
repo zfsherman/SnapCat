@@ -12,6 +12,7 @@
 ## 活文档索引
 
 - [`DESIGN.md`](../DESIGN.md) — SnapCat 全局视觉与交互设计系统正本（阶段 2B 归档）
+- [`release-ci.md`](002-app-updater/release-ci.md) — GitHub 托管 macOS Runner 自动打包与发版 Secrets 配置手册
 
 ## 条目索引
 

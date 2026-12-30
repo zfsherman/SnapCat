@@ -14,9 +14,13 @@ BUILD=""
 NOTES=""
 NOTES_FILE=""
 NOTARY_PROFILE="${SNAPCAT_NOTARY_PROFILE:-}"
+NOTARY_KEYCHAIN="${SNAPCAT_NOTARY_KEYCHAIN:-}"
 SKIP_NOTARIZE=0
 DRY_RUN=0
+ALLOW_EXISTING_TAG=0
+NO_BUMP_PROJECT_YML=0
 SPARKLE_ACCOUNT="snapcat"
+ED_KEY_FILE=""
 OUTPUT_DIR=""
 REPO="zfsherman/SnapCat"
 DOWNLOAD_URL=""
@@ -34,10 +38,15 @@ usage() {
   --notes <text>            更新说明文本（默认: "SnapCat <version> 常规优化与稳定性提升"）
   --notes-file <path>       从文件读取更新说明（与 --notes 互斥）
   --notary-profile <name>   notarytool keychain profile（也可通过环境变量 SNAPCAT_NOTARY_PROFILE 提供）
+  --notary-keychain <path>  notarytool 专用 keychain 路径（也可通过 SNAPCAT_NOTARY_KEYCHAIN 提供）
   --skip-notarize           显式跳过 Apple 公证与 staple（用于本地演练或免公证构建）
   --dry-run                 全流程真实构建、签名、打包、EdDSA 签名与 appcast.xml 生成校验；
                             不修改 project.yml、不提交 git、不调用 gh release create
   --sparkle-account <name>  Sparkle EdDSA Keychain 账户名（默认: snapcat）
+  --ed-key-file <path>      从私钥文件读取 Sparkle EdDSA 私钥（用于 CI 无钥匙串场景，
+                            优先级高于 --sparkle-account）
+  --allow-existing-tag      允许本地已存在 refs/tags/v<version>（用于 GitHub Actions tag 触发）
+  --no-bump-project-yml     不回写 project.yml（仅通过 xcodebuild 覆盖版本号，适合 CI 构建）
   --output-dir <dir>        产物输出目录（默认: .build/release/<version>）
   --repo <owner/name>       GitHub 仓库（默认: zfsherman/SnapCat）
   --download-url <url>      自定义 appcast enclosure 下载地址
@@ -110,6 +119,11 @@ while [[ $# -gt 0 ]]; do
       NOTARY_PROFILE="$2"
       shift 2
       ;;
+    --notary-keychain)
+      require_option_value "$@"
+      NOTARY_KEYCHAIN="$2"
+      shift 2
+      ;;
     --skip-notarize)
       SKIP_NOTARIZE=1
       shift
@@ -118,9 +132,22 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN=1
       shift
       ;;
+    --allow-existing-tag)
+      ALLOW_EXISTING_TAG=1
+      shift
+      ;;
+    --no-bump-project-yml)
+      NO_BUMP_PROJECT_YML=1
+      shift
+      ;;
     --sparkle-account)
       require_option_value "$@"
       SPARKLE_ACCOUNT="$2"
+      shift 2
+      ;;
+    --ed-key-file)
+      require_option_value "$@"
+      ED_KEY_FILE="$2"
       shift 2
       ;;
     --output-dir)
@@ -167,7 +194,9 @@ if [[ -z "$NOTES" ]]; then
   NOTES="SnapCat ${VERSION} 常规优化与稳定性提升"
 fi
 
+BUILD_WAS_EXPLICIT=1
 if [[ -z "$BUILD" ]]; then
+  BUILD_WAS_EXPLICIT=0
   CURRENT_BUILD="$(python3 -c '
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -210,8 +239,8 @@ done
 if [[ "$DRY_RUN" -eq 0 ]]; then
   require_cmd gh
   gh auth status >/dev/null 2>&1 || die "gh 未登录，请先执行 gh auth login"
-  if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null 2>&1; then
-    die "本地 git tag v${VERSION} 已存在"
+  if [[ "$ALLOW_EXISTING_TAG" -eq 0 ]] && git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+    die "本地 git tag v${VERSION} 已存在（如在 CI tag 触发下运行请传 --allow-existing-tag）"
   fi
   if gh release view "v${VERSION}" --repo "$REPO" >/dev/null 2>&1; then
     die "GitHub Release v${VERSION} 在 ${REPO} 上已存在"
@@ -249,13 +278,50 @@ INFO_PLIST_SRC="$REPO_ROOT/Resources/Info.plist"
 EXPECTED_PUBKEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$INFO_PLIST_SRC" 2>/dev/null || true)"
 [[ -n "$EXPECTED_PUBKEY" ]] || die "Resources/Info.plist 缺少 SUPublicEDKey"
 
-KEYCHAIN_PUBKEY="$("$GENERATE_KEYS" --account "$SPARKLE_ACCOUNT" -p | tr -d '[:space:]')"
-if [[ "$KEYCHAIN_PUBKEY" != "$EXPECTED_PUBKEY" ]]; then
-  die "Sparkle 公钥不匹配（account=${SPARKLE_ACCOUNT}）！
+SIGN_UPDATE_KEY_ARGS=()
+if [[ -n "$ED_KEY_FILE" ]]; then
+  [[ -f "$ED_KEY_FILE" ]] || die "--ed-key-file 不存在: $ED_KEY_FILE"
+  DERIVED_PUBKEY="$(swift - "$ED_KEY_FILE" <<'SWIFT'
+import CryptoKit
+import Foundation
+
+let path = CommandLine.arguments[1]
+let rawText = try String(contentsOfFile: path, encoding: .utf8)
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+guard let decoded = Data(base64Encoded: rawText) else {
+    fputs("EdDSA 私钥文件不是合法 Base64\n", stderr)
+    exit(1)
+}
+if decoded.count == 32 {
+    let key = try Curve25519.Signing.PrivateKey(rawRepresentation: decoded)
+    print(key.publicKey.rawRepresentation.base64EncodedString())
+} else if decoded.count == 96 {
+    // Legacy Sparkle 2 exported format: 64-byte private + 32-byte public key.
+    print(decoded.suffix(32).base64EncodedString())
+} else {
+    fputs("不支持的 EdDSA 私钥长度: \(decoded.count) bytes（期望 32 或 96 字节）\n", stderr)
+    exit(1)
+}
+SWIFT
+)" || die "无法从 --ed-key-file 推导 EdDSA 公钥"
+  DERIVED_PUBKEY="$(printf '%s' "$DERIVED_PUBKEY" | tr -d '[:space:]')"
+  if [[ "$DERIVED_PUBKEY" != "$EXPECTED_PUBKEY" ]]; then
+    die "Sparkle 公钥不匹配（--ed-key-file）！
+  Info.plist SUPublicEDKey: $EXPECTED_PUBKEY
+  私钥推导公钥:             $DERIVED_PUBKEY"
+  fi
+  SIGN_UPDATE_KEY_ARGS=(--ed-key-file "$ED_KEY_FILE")
+  log "EdDSA 公钥校验通过（--ed-key-file）"
+else
+  KEYCHAIN_PUBKEY="$("$GENERATE_KEYS" --account "$SPARKLE_ACCOUNT" -p | tr -d '[:space:]')"
+  if [[ "$KEYCHAIN_PUBKEY" != "$EXPECTED_PUBKEY" ]]; then
+    die "Sparkle 公钥不匹配（account=${SPARKLE_ACCOUNT}）！
   Info.plist SUPublicEDKey: $EXPECTED_PUBKEY
   Keychain 公钥:           $KEYCHAIN_PUBKEY"
+  fi
+  SIGN_UPDATE_KEY_ARGS=(--account "$SPARKLE_ACCOUNT")
+  log "EdDSA 公钥校验通过（account=${SPARKLE_ACCOUNT}）"
 fi
-log "EdDSA 公钥校验通过（account=${SPARKLE_ACCOUNT}）"
 
 # 临时目录统一清理
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/snapcat-release.XXXXXX")"
@@ -314,6 +380,10 @@ print("1" if len(data) > 0 else "0")
     fi
     MAX_EXISTING_BUILD="$(read_max_build "$EXISTING_APPCAST")" \
       || die "无法解析线上 appcast.xml 最高 sparkle:version，已中止正式发布"
+    if [[ "$BUILD_WAS_EXPLICIT" -eq 0 && "$BUILD" -le "$MAX_EXISTING_BUILD" ]]; then
+      BUILD="$((MAX_EXISTING_BUILD + 1))"
+      log "未显式指定 --build，已自动递增为线上最高 build + 1 -> ${BUILD}"
+    fi
     if [[ "$BUILD" -le "$MAX_EXISTING_BUILD" ]]; then
       die "正式发布要求新 build (${BUILD}) 严格大于线上最高 sparkle:version (${MAX_EXISTING_BUILD})"
     fi
@@ -342,8 +412,8 @@ else
 fi
 
 # 2. 版本号处理
-log "步骤 2/6: 版本号处理 (${VERSION} / build ${BUILD}, dry-run=${DRY_RUN})"
-if [[ "$DRY_RUN" -eq 0 ]]; then
+log "步骤 2/6: 版本号处理 (${VERSION} / build ${BUILD}, dry-run=${DRY_RUN}, no-bump=${NO_BUMP_PROJECT_YML})"
+if [[ "$DRY_RUN" -eq 0 && "$NO_BUMP_PROJECT_YML" -eq 0 ]]; then
   python3 - "$REPO_ROOT/project.yml" "$VERSION" "$BUILD" <<'PY'
 import re, sys
 path, version, build = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -413,7 +483,11 @@ ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
 NOTARIZED_STATUS="skipped"
 if [[ "$SKIP_NOTARIZE" -eq 0 ]]; then
   log "提交 Apple 公证 (profile=${NOTARY_PROFILE})..."
-  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  NOTARY_EXTRA_ARGS=()
+  if [[ -n "$NOTARY_KEYCHAIN" ]]; then
+    NOTARY_EXTRA_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+  fi
+  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" ${NOTARY_EXTRA_ARGS[@]+"${NOTARY_EXTRA_ARGS[@]}"} --wait
   log "执行 stapler staple..."
   xcrun stapler staple "$APP_PATH"
   rm -f "$ZIP_PATH"
@@ -426,7 +500,7 @@ fi
 
 # 5. EdDSA 签名与 appcast.xml 生成
 log "步骤 5/6: EdDSA 签名与 appcast.xml 生成"
-SIGN_OUTPUT="$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$ZIP_PATH")"
+SIGN_OUTPUT="$("$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" "$ZIP_PATH")"
 log "sign_update 输出: $SIGN_OUTPUT"
 
 read -r ED_SIGNATURE ZIP_LENGTH < <(python3 -c '
@@ -445,7 +519,7 @@ if [[ "$ZIP_LENGTH" != "$ACTUAL_ZIP_SIZE" ]]; then
 fi
 
 log "复验最终 ZIP EdDSA 签名..."
-"$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" --verify "$ZIP_PATH" "$ED_SIGNATURE"
+"$SIGN_UPDATE" "${SIGN_UPDATE_KEY_ARGS[@]}" --verify "$ZIP_PATH" "$ED_SIGNATURE"
 
 NOTES_TMP="$WORK_TMP/notes.txt"
 printf '%s' "$NOTES" > "$NOTES_TMP"
