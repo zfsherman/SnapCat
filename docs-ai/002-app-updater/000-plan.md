@@ -2,10 +2,10 @@
 
 | | |
 | --- | --- |
-| **状态** | 已批准（2026-12-30，含本地 commit 授权） |
+| **状态** | 已实现 |
 | **锚定日期** | 2026-12-30 |
-| **主要 PR / Commit** | （合入后补全） |
-| **关联文档** | [001-snapcat-mvp](../001-snapcat-mvp/000-plan.md)、`DESIGN.md`、`docs-ai/002-app-updater/ui/`（确认后归档） |
+| **主要 PR / Commit** | `feat/app-updater`：`be1ee44`..`5333251`（见 [001-action.md](001-action.md)） |
+| **关联文档** | [001-snapcat-mvp](../001-snapcat-mvp/000-plan.md)、`DESIGN.md`、`docs-ai/002-app-updater/ui/`、[001-action.md](001-action.md) |
 
 ## 背景
 
