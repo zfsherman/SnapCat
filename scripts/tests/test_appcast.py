@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -440,15 +441,28 @@ class ReleaseScriptTest(unittest.TestCase):
         self.addCleanup(self.tmpdir.cleanup)
         self.fake_bin = os.path.join(self.tmpdir.name, "bin")
         self.fake_sparkle = os.path.join(self.tmpdir.name, "sparkle")
+        self.fake_repo = os.path.join(self.tmpdir.name, "repo")
         os.makedirs(self.fake_bin, exist_ok=True)
         os.makedirs(self.fake_sparkle, exist_ok=True)
+        os.makedirs(os.path.join(self.fake_repo, "scripts", "lib"), exist_ok=True)
+        os.makedirs(os.path.join(self.fake_repo, "Resources"), exist_ok=True)
+
+        # Isolate shell tests in a temporary repo copy so real project.yml / caches are never touched.
+        shutil.copy2(RELEASE_SCRIPT, os.path.join(self.fake_repo, "scripts", "release.sh"))
+        shutil.copy2(APPCAST_SCRIPT, os.path.join(self.fake_repo, "scripts", "lib", "appcast.py"))
+        shutil.copy2(os.path.join(REPO_ROOT, "project.yml"), os.path.join(self.fake_repo, "project.yml"))
+        shutil.copy2(
+            os.path.join(REPO_ROOT, "Resources", "Info.plist"),
+            os.path.join(self.fake_repo, "Resources", "Info.plist"),
+        )
+        self.isolated_release_script = os.path.join(self.fake_repo, "scripts", "release.sh")
 
         pubkey = subprocess.check_output(
             [
                 "/usr/libexec/PlistBuddy",
                 "-c",
                 "Print :SUPublicEDKey",
-                os.path.join(REPO_ROOT, "Resources", "Info.plist"),
+                os.path.join(self.fake_repo, "Resources", "Info.plist"),
             ],
             text=True,
         ).strip()
@@ -478,8 +492,8 @@ class ReleaseScriptTest(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", RELEASE_SCRIPT, *args],
-            cwd=REPO_ROOT,
+            ["bash", self.isolated_release_script, *args],
+            cwd=self.fake_repo,
             env=env,
             capture_output=True,
             text=True,
@@ -611,30 +625,58 @@ printf '200'
         self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
 
     def test_formal_release_allows_first_release_when_no_published_releases(self) -> None:
-        project_yml = os.path.join(REPO_ROOT, "project.yml")
-        with open(project_yml, "rb") as fh:
-            original_project_yml = fh.read()
-        def restore_project_yml() -> None:
-            with open(project_yml, "wb") as out:
-                out.write(original_project_yml)
-
-        self.addCleanup(restore_project_yml)
-
         self._write_fake_gh(
             """#!/usr/bin/env bash
 case "$1 $2" in
   "auth status") exit 0 ;;
   "release view") exit 1 ;;
-  "release list") echo '[]'; exit 0 ;;
+  "release list")
+    for arg in "$@"; do
+      if [[ "$arg" == "--exclude-pre-releases" ]]; then
+        echo "UNEXPECTED_EXCLUDE_PRERELEASES" >&2
+        exit 77
+      fi
+    done
+    echo '[]'
+    exit 0
+    ;;
 esac
 exit 1
 """
         )
-        # Reaches build step (sentinel 98) instead of blocking on missing appcast.
+        # Reaches build step (sentinel 98) in isolated repo copy without touching real project.yml.
         res = self._run_release(["--version", "1.0.0", "--build", "1", "--skip-notarize"])
         self.assertEqual(res.returncode, 98, msg=res.stderr)
         self.assertIn("尚无已发布 Release", res.stdout)
         self.assertIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
+
+    def test_formal_release_blocks_when_only_prerelease_exists_without_appcast(self) -> None:
+        self._write_fake_gh(
+            """#!/usr/bin/env bash
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "release view") exit 1 ;;
+  "release list")
+    for arg in "$@"; do
+      if [[ "$arg" == "--exclude-pre-releases" ]]; then
+        echo '[]'
+        exit 0
+      fi
+    done
+    echo '[{"tagName":"v1.0.0-rc.1"}]'
+    exit 0
+    ;;
+esac
+exit 1
+"""
+        )
+        self._write_fake_curl(
+            "#!/usr/bin/env bash\nout=''\nwhile [[ $# -gt 0 ]]; do [[ $1 == '-o' ]] && out=$2 && shift 2 || shift; done\n: > \"$out\"\nprintf '404'\n"
+        )
+        res = self._run_release(["--version", "1.0.0", "--build", "2", "--skip-notarize"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("HTTP 404", res.stderr)
+        self.assertNotIn("SENTINEL_XCODEGEN_CALLED", res.stderr)
 
 
 if __name__ == "__main__":

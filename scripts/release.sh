@@ -217,12 +217,12 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   fi
 fi
 
-# 定位 Sparkle CLI 工具
+# 定位 Sparkle CLI 工具（显式 SPARKLE_BIN_DIR 优先于本地缓存，便于隔离测试与自定义路径）
 SPARKLE_RESOLVED_BIN=""
-if [[ -x "$SPARKLE_CACHE_DIR/bin/generate_keys" && -x "$SPARKLE_CACHE_DIR/bin/sign_update" ]]; then
-  SPARKLE_RESOLVED_BIN="$SPARKLE_CACHE_DIR/bin"
-elif [[ -n "${SPARKLE_BIN_DIR:-}" && -x "$SPARKLE_BIN_DIR/generate_keys" && -x "$SPARKLE_BIN_DIR/sign_update" ]]; then
+if [[ -n "${SPARKLE_BIN_DIR:-}" && -x "$SPARKLE_BIN_DIR/generate_keys" && -x "$SPARKLE_BIN_DIR/sign_update" ]]; then
   SPARKLE_RESOLVED_BIN="$SPARKLE_BIN_DIR"
+elif [[ -x "$SPARKLE_CACHE_DIR/bin/generate_keys" && -x "$SPARKLE_CACHE_DIR/bin/sign_update" ]]; then
+  SPARKLE_RESOLVED_BIN="$SPARKLE_CACHE_DIR/bin"
 else
   log "未找到本地 Sparkle ${SPARKLE_VERSION} CLI，正在下载官方工具包..."
   TMP_SPARKLE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/snapcat-sparkle.XXXXXX")"
@@ -286,7 +286,7 @@ print(max(builds))
 }
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  if ! RELEASE_LIST_JSON="$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName)"; then
+  if ! RELEASE_LIST_JSON="$(gh release list --repo "$REPO" --exclude-drafts --limit 1 --json tagName)"; then
     die "无法查询 ${REPO} 的 Release 列表，已中止正式发布以防覆盖历史 appcast.xml"
   fi
   HAS_PUBLISHED_RELEASE="$(python3 -c '
