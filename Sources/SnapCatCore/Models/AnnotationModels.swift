@@ -12,6 +12,13 @@ public enum AnnotationTool: String, CaseIterable, Codable, Hashable, Sendable {
     case blur
     case stepNumber
 
+    public var isSelectable: Bool {
+        switch self {
+        case .rectangle, .ellipse, .arrow, .brush, .text, .stepNumber: true
+        case .mosaic, .blur: false
+        }
+    }
+
     public var supportsColor: Bool {
         switch self {
         case .mosaic, .blur:
@@ -61,6 +68,11 @@ public enum AnnotationSizePreset: Int, CaseIterable, Codable, Hashable, Sendable
         case .medium: return 3
         case .large: return 5
         }
+    }
+
+    /// Diameter shared by the live cursor, draft mask and exported stroke.
+    public var redactionBrushDiameter: CGFloat {
+        max(strokeWidth * 6, mosaicCellSize * 2.5)
     }
 
     /// Font size in points for text tool (15 / 20 / 26 pt).
@@ -145,6 +157,9 @@ public struct AnnotationItem: Identifiable, Hashable, Sendable {
     public var tool: AnnotationTool
     public var color: AnnotationColor
     public var sizePreset: AnnotationSizePreset
+    public static let textFontSizeOptions: [CGFloat] = [12, 14, 16, 18, 20, 24, 28, 32, 36, 48]
+    public var customFontSize: CGFloat?
+    public var effectiveFontSize: CGFloat { customFontSize ?? sizePreset.fontSize }
     public var startPoint: CGPoint
     public var endPoint: CGPoint
     public var points: [CGPoint]
@@ -156,6 +171,7 @@ public struct AnnotationItem: Identifiable, Hashable, Sendable {
         tool: AnnotationTool,
         color: AnnotationColor = .red,
         sizePreset: AnnotationSizePreset = .medium,
+        customFontSize: CGFloat? = nil,
         startPoint: CGPoint = .zero,
         endPoint: CGPoint = .zero,
         points: [CGPoint] = [],
@@ -166,6 +182,7 @@ public struct AnnotationItem: Identifiable, Hashable, Sendable {
         self.tool = tool
         self.color = color
         self.sizePreset = sizePreset
+        self.customFontSize = customFontSize
         self.startPoint = startPoint
         self.endPoint = endPoint
         self.points = points

@@ -46,7 +46,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SnapCatCoreTests",
-            dependencies: ["SnapCatCore"],
+            dependencies: ["SnapCatCore", "SnapCatApp"],
             path: "Tests/SnapCatCoreTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

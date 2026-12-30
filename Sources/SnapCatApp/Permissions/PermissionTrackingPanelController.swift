@@ -22,19 +22,39 @@ public final class PermissionTrackingPanelController: NSObject {
     public private(set) var isPresented = false
 
     private var panel: NonActivatingTrackerPanel?
+    private var shadowPanel: NonActivatingTrackerPanel?
+    private var shadowHostView: TrackerShadowHostView?
     private var contentContainer: TrackerContentHostView?
     private var isDragging = false
+    private var isGliding = false
     private var isPausedForModal = false
+    private var detectedSystemModal = false
+    private var isPausedForPopover = false
+    private var isOnCurrentSpace = true
     private var hasDropped = false
     private var showTimeoutFallback = false
+    private var activeAnimationDestination: CGRect?
 
     // Tracking & animation state
     private var trackingTimer: Timer?
     private var timeoutTask: Task<Void, Never>?
-    private var calibrationTimer: Timer?
-    private var glideTimer: Timer?
-    private var activeAppObserver: NSObjectProtocol?
-    private var terminateObserver: NSObjectProtocol?
+    // The run loop retains the link, which retains this target. Its callback only
+    // captures the controller weakly so teardown can always invalidate the link.
+    @MainActor
+    private final class DisplayLinkTarget: NSObject {
+        let step: (CFTimeInterval) -> Void
+
+        init(step: @escaping (CFTimeInterval) -> Void) {
+            self.step = step
+        }
+
+        @objc func tick(_ link: CADisplayLink) {
+            step(link.targetTimestamp)
+        }
+    }
+
+    private var animationLink: CADisplayLink?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private struct SettingsWindowInfo {
         let windowID: CGWindowID
         let ownerPID: pid_t
@@ -49,7 +69,6 @@ public final class PermissionTrackingPanelController: NSObject {
     private var isFastPolling = false
     private var anchorFallbackRect: CGRect?
     private var presentationGeneration: UInt64 = 0
-    private var autoPausedForModal = false
 
     // Banner target metrics (DESIGN.md Section 4)
     private let targetBannerWidth: CGFloat = 508
@@ -61,8 +80,14 @@ public final class PermissionTrackingPanelController: NSObject {
         super.init()
     }
 
-    deinit {
-        // Note: timers & observers are invalidated in dismiss(); keep safe cleanup via MainActor if needed.
+    isolated deinit {
+        stopTimers()
+        removeWorkspaceObservers()
+        if let panel, let shadowPanel, panel.childWindows?.contains(shadowPanel) == true {
+            panel.removeChildWindow(shadowPanel)
+        }
+        shadowPanel?.orderOut(nil)
+        panel?.orderOut(nil)
     }
 
     public func present(sourceRowScreenRect: CGRect?, anchorFallbackRect: CGRect? = nil) {
@@ -70,8 +95,12 @@ public final class PermissionTrackingPanelController: NSObject {
         self.anchorFallbackRect = anchorFallbackRect
         self.hasDropped = false
         self.showTimeoutFallback = false
+        self.isDragging = false
         self.isPausedForModal = false
-        self.autoPausedForModal = false
+        self.detectedSystemModal = false
+        self.isPausedForPopover = false
+        self.isOnCurrentSpace = true
+        unchangedTickCount = 0
         self.isPresented = true
         self.trackedWindowID = nil
         self.trackedSettingsPID = nil
@@ -79,9 +108,20 @@ public final class PermissionTrackingPanelController: NSObject {
         stopTimers()
 
         let trackerPanel = ensurePanel()
+        let shadow = ensureShadowPanel(attachedTo: trackerPanel)
         let host = ensureContentView(in: trackerPanel)
+        host.resetInteractionState()
         host.setHasDropped(false)
         host.setTimeoutFallbackVisible(false)
+
+        // Cancel any in-flight 120ms dismiss fade-out before configuring the new presentation.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            trackerPanel.animator().alphaValue = 1
+            shadow.animator().alphaValue = 1
+        }
+        trackerPanel.alphaValue = 1
+        shadow.alphaValue = 1
 
         let matched = Self.findSystemSettingsWindow(preferredID: nil)
         let destination: CGRect
@@ -90,6 +130,9 @@ public final class PermissionTrackingPanelController: NSObject {
             trackedSettingsPID = matched.ownerPID
             lastSettingsFrame = matched.frame
             destination = computeBannerFrame(for: matched.frame)
+            detectedSystemModal = Self.detectSystemModalOverSettings(
+                settingsPID: matched.ownerPID, settingsWindowID: matched.windowID, settingsFrame: matched.frame
+            )
         } else {
             lastSettingsFrame = nil
             destination = computeTemporaryDockFrame(anchorFallback: anchorFallbackRect)
@@ -99,33 +142,38 @@ public final class PermissionTrackingPanelController: NSObject {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         if reduceMotion || sourceRowScreenRect == nil {
-            trackerPanel.setFrame(destination, display: true)
-            host.setMorphProgress(1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
-            trackerPanel.alphaValue = 0
+            setCardFrame(destination)
+            setMorphState(progress: 1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
             if shouldBeVisibleForFrontmostApp() {
-                trackerPanel.orderFrontRegardless()
-            }
+                trackerPanel.alphaValue = 0
+                shadow.alphaValue = 0
+                showPanels()
 
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = SnapCatTokens.Motion.reducedFadeDuration
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                trackerPanel.animator().alphaValue = 1
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = SnapCatTokens.Motion.reducedFadeDuration
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    trackerPanel.animator().alphaValue = 1
+                    shadow.animator().alphaValue = 1
+                }
+            } else {
+                hidePanels()
+                trackerPanel.alphaValue = 1
+                shadow.alphaValue = 1
             }
         } else if let startRect = sourceRowScreenRect {
             // Card Detach & Morph-Glide (360ms spring, response: 0.36, dampingFraction: 0.86)
-            trackerPanel.alphaValue = 1
-            trackerPanel.setFrame(startRect, display: true)
-            host.setMorphProgress(0.0, cornerRadius: SnapCatTokens.Radius.group, showSnapshot: true)
+            setCardFrame(startRect)
+            setMorphState(progress: 0.0, cornerRadius: SnapCatTokens.Radius.group, showSnapshot: true)
             if shouldBeVisibleForFrontmostApp() {
-                trackerPanel.orderFrontRegardless()
+                showPanels()
+            } else {
+                hidePanels()
             }
 
             startMorphGlide(
                 from: startRect,
                 to: destination,
-                startCornerRadius: SnapCatTokens.Radius.group,
-                endCornerRadius: targetCornerRadius,
-                showSnapshotCrossfade: true
+                startCornerRadius: SnapCatTokens.Radius.group
             )
         }
 
@@ -138,21 +186,38 @@ public final class PermissionTrackingPanelController: NSObject {
         contentContainer?.setHasDropped(true)
     }
 
+    func setPopoverVisible(_ visible: Bool) {
+        guard isPresented, isPausedForPopover != visible else { return }
+        isPausedForPopover = visible
+        if visible {
+            if animationLink != nil || isGliding {
+                finishActiveAnimationAtDestination()
+            }
+            contentContainer?.resetInteractionState()
+            hidePanels()
+        } else {
+            trackSettingsWindowTick()
+        }
+    }
+
     public func pauseForModalIfNeeded(_ isModalVisible: Bool) {
         guard isPresented else { return }
         isPausedForModal = isModalVisible
         if isModalVisible {
-            panel?.orderOut(nil)
-        } else {
-            updateVisibilityForFrontmostApp()
+            if animationLink != nil || isGliding {
+                finishActiveAnimationAtDestination()
+            }
+            contentContainer?.resetInteractionState()
         }
+        updateVisibilityForFrontmostApp()
     }
 
     public func dismiss(animated: Bool = true, completion: (@MainActor () -> Void)? = nil) {
         presentationGeneration &+= 1
         let closingGeneration = presentationGeneration
 
-        guard isPresented || panel?.isVisible == true else {
+        guard isPresented || panel?.isVisible == true || shadowPanel?.isVisible == true else {
+            contentContainer?.resetInteractionState()
             completion?()
             return
         }
@@ -161,20 +226,24 @@ public final class PermissionTrackingPanelController: NSObject {
         trackedWindowID = nil
         trackedSettingsPID = nil
         lastSettingsFrame = nil
-        autoPausedForModal = false
         stopTimers()
         removeWorkspaceObservers()
-        timeoutTask?.cancel()
-        timeoutTask = nil
+        contentContainer?.resetInteractionState()
 
         guard let trackerPanel = panel else {
             completion?()
             return
         }
 
-        if !animated || !trackerPanel.isVisible {
-            trackerPanel.orderOut(nil)
+        if !animated || (!trackerPanel.isVisible && shadowPanel?.isVisible != true) {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                trackerPanel.animator().alphaValue = 1
+                shadowPanel?.animator().alphaValue = 1
+            }
+            hidePanels()
             trackerPanel.alphaValue = 1
+            shadowPanel?.alphaValue = 1
             completion?()
             return
         }
@@ -187,13 +256,15 @@ public final class PermissionTrackingPanelController: NSObject {
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             trackerPanel.animator().alphaValue = 0
+            shadowPanel?.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor in
                 guard let self, self.presentationGeneration == closingGeneration else {
                     return
                 }
-                trackerPanel.orderOut(nil)
+                self.hidePanels()
                 trackerPanel.alphaValue = 1
+                self.shadowPanel?.alphaValue = 1
                 completion?()
             }
         })
@@ -212,14 +283,54 @@ public final class PermissionTrackingPanelController: NSObject {
             defer: false
         )
         newPanel.isFloatingPanel = true
+        newPanel.becomesKeyOnlyIfNeeded = true
         newPanel.level = .floating
         newPanel.backgroundColor = .clear
         newPanel.isOpaque = false
-        newPanel.hasShadow = true
+        newPanel.hasShadow = false
         newPanel.hidesOnDeactivate = false
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel = newPanel
         return newPanel
+    }
+
+    private func ensureShadowPanel(attachedTo trackerPanel: NonActivatingTrackerPanel) -> NonActivatingTrackerPanel {
+        let shadow: NonActivatingTrackerPanel
+        if let existing = shadowPanel {
+            shadow = existing
+        } else {
+            let shadowRect = trackerPanel.frame.insetBy(dx: -Self.shadowInset, dy: -Self.shadowInset)
+            let newShadowPanel = NonActivatingTrackerPanel(
+                contentRect: shadowRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            newShadowPanel.isFloatingPanel = true
+            newShadowPanel.becomesKeyOnlyIfNeeded = true
+            newShadowPanel.level = .floating
+            newShadowPanel.backgroundColor = .clear
+            newShadowPanel.isOpaque = false
+            newShadowPanel.hasShadow = false
+            newShadowPanel.hidesOnDeactivate = false
+            newShadowPanel.ignoresMouseEvents = true
+            newShadowPanel.collectionBehavior = trackerPanel.collectionBehavior
+
+            let shadowView = TrackerShadowHostView(
+                frame: NSRect(origin: .zero, size: shadowRect.size),
+                shadowInset: Self.shadowInset
+            )
+            shadowView.autoresizingMask = [.width, .height]
+            newShadowPanel.contentView = shadowView
+            shadowHostView = shadowView
+            shadowPanel = newShadowPanel
+            shadow = newShadowPanel
+        }
+
+        if !(trackerPanel.childWindows?.contains(shadow) ?? false) {
+            trackerPanel.addChildWindow(shadow, ordered: .below)
+        }
+        return shadow
     }
 
     private func ensureContentView(in trackerPanel: NonActivatingTrackerPanel) -> TrackerContentHostView {
@@ -265,10 +376,64 @@ public final class PermissionTrackingPanelController: NSObject {
         return host
     }
 
+    private func showPanels() {
+        guard let trackerPanel = panel else { return }
+        let shadow = ensureShadowPanel(attachedTo: trackerPanel)
+        syncShadowPanelFrame(to: trackerPanel.frame)
+        trackerPanel.orderFrontRegardless()
+        if !(trackerPanel.childWindows?.contains(shadow) ?? false) {
+            trackerPanel.addChildWindow(shadow, ordered: .below)
+        }
+        if !shadow.isVisible {
+            shadow.order(.below, relativeTo: trackerPanel.windowNumber)
+        }
+    }
+
+    private func hidePanels() {
+        let wasVisible = (panel?.isVisible == true) || (shadowPanel?.isVisible == true)
+        if wasVisible || contentContainer?.hasActiveInteractionState == true {
+            contentContainer?.resetInteractionState()
+        }
+        if let panel, let shadowPanel, panel.childWindows?.contains(shadowPanel) == true {
+            panel.removeChildWindow(shadowPanel)
+        }
+        if shadowPanel?.isVisible == true {
+            shadowPanel?.orderOut(nil)
+        }
+        if panel?.isVisible == true {
+            panel?.orderOut(nil)
+        }
+    }
+
     // MARK: - Geometry Calculations
 
+    // The interactive panel frame strictly equals the visible card. The 12pt
+    // shadow halo lives exclusively in the mouse-transparent child shadowPanel.
+    private static let shadowInset: CGFloat = 12
+
+    private func setCardFrame(_ frame: CGRect) {
+        if panel?.frame != frame {
+            panel?.setFrame(frame, display: false)
+        }
+        syncShadowPanelFrame(to: frame)
+    }
+
+    private func syncShadowPanelFrame(to cardFrame: CGRect) {
+        let shadowRect = cardFrame.insetBy(dx: -Self.shadowInset, dy: -Self.shadowInset)
+        if shadowPanel?.frame != shadowRect {
+            shadowPanel?.setFrame(shadowRect, display: false)
+        }
+        shadowHostView?.updateShadowPath()
+    }
+
+    private func setMorphState(progress: Double, cornerRadius: CGFloat, showSnapshot: Bool) {
+        contentContainer?.setMorphProgress(progress, cornerRadius: cornerRadius, showSnapshot: showSnapshot)
+        shadowHostView?.setCornerRadius(cornerRadius)
+    }
+
     private func isValidSettingsDropLocation(_ screenPoint: NSPoint) -> Bool {
-        guard let matched = Self.findSystemSettingsWindow(preferredID: trackedWindowID),
+        guard isPresented, !isSuppressed,
+              let matched = Self.findSystemSettingsWindow(preferredID: trackedWindowID),
               matched.isOnscreen else {
             return false
         }
@@ -340,7 +505,7 @@ public final class PermissionTrackingPanelController: NSObject {
         let sidebarWidth = computeSidebarWidth(for: settingsFrame)
         let detailMinX = settingsFrame.minX + sidebarWidth
         let detailWidth = max(0, settingsFrame.maxX - detailMinX)
-        let dropMinY = settingsFrame.minY + bannerHeight + 8
+        let dropMinY = settingsFrame.minY + bannerHeight + 12
         let dropHeight = max(0, settingsFrame.maxY - dropMinY)
         return CGRect(x: detailMinX, y: dropMinY, width: detailWidth, height: dropHeight)
     }
@@ -348,9 +513,9 @@ public final class PermissionTrackingPanelController: NSObject {
     private func computeBannerFrame(for settingsFrame: CGRect) -> CGRect {
         let sidebarWidth = Self.computeSidebarWidth(for: settingsFrame)
         let detailMinX = settingsFrame.minX + sidebarWidth
-        let detailWidth = max(320, settingsFrame.maxX - detailMinX)
+        let detailWidth = settingsFrame.maxX - detailMinX
         let horizontalPadding: CGFloat = 20
-        let bannerWidth = min(targetBannerWidth, max(320, detailWidth - horizontalPadding * 2))
+        let bannerWidth = min(targetBannerWidth, detailWidth - horizontalPadding * 2)
         let originX = detailMinX + (detailWidth - bannerWidth) / 2
         let originY = settingsFrame.minY + 12
 
@@ -490,83 +655,85 @@ public final class PermissionTrackingPanelController: NSObject {
 
     // MARK: - Morph-Glide & Calibration Springs
 
-    private func startMorphGlide(
-        from startRect: CGRect,
-        to endRect: CGRect,
-        startCornerRadius: CGFloat,
-        endCornerRadius: CGFloat,
-        showSnapshotCrossfade: Bool
+    private func stopAnimation() {
+        animationLink?.invalidate()
+        animationLink = nil
+        activeAnimationDestination = nil
+        isGliding = false
+        contentContainer?.setGlideInteractionBlocked(false)
+    }
+
+    private func finishActiveAnimationAtDestination() {
+        let destination = activeAnimationDestination
+        stopAnimation()
+        if let destination {
+            setCardFrame(destination)
+        }
+        setMorphState(progress: 1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
+    }
+
+    private func animateFrames(
+        destination: CGRect,
+        blocksInteraction: Bool,
+        _ step: @escaping (PermissionTrackingPanelController, TimeInterval) -> Bool
     ) {
-        glideTimer?.invalidate()
-        guard let trackerPanel = panel, let host = contentContainer else { return }
-
-        // Analytic damped spring matching SwiftUI response: 0.36, dampingFraction: 0.86
-        let omega = 2.0 * Double.pi / 0.36
-        let zeta = 0.86
-        let startTime = CACurrentMediaTime()
-        let maxDuration: TimeInterval = 0.65
-
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isPresented else {
-                    self?.glideTimer?.invalidate()
-                    self?.glideTimer = nil
-                    return
-                }
-                let elapsed = CACurrentMediaTime() - startTime
-                let rawProgress = Self.dampedSpringStep(t: elapsed, omega: omega, zeta: zeta)
-                let clamped = min(max(rawProgress, 0.0), 1.0)
-
-                let rect = Self.interpolateRect(from: startRect, to: endRect, t: rawProgress)
-                let radius = startCornerRadius + (endCornerRadius - startCornerRadius) * clamped
-                trackerPanel.setFrame(rect, display: true)
-                host.setMorphProgress(clamped, cornerRadius: radius, showSnapshot: showSnapshotCrossfade)
-
-                if elapsed >= maxDuration || (elapsed > 0.25 && abs(1.0 - rawProgress) < 0.002) {
-                    self.glideTimer?.invalidate()
-                    self.glideTimer = nil
-                    trackerPanel.setFrame(endRect, display: true)
-                    host.setMorphProgress(1.0, cornerRadius: endCornerRadius, showSnapshot: false)
-                }
+        stopAnimation()
+        guard let view = panel?.contentView else { return }
+        activeAnimationDestination = destination
+        isGliding = blocksInteraction
+        contentContainer?.setGlideInteractionBlocked(blocksInteraction)
+        let start = CACurrentMediaTime()
+        let target = DisplayLinkTarget { [weak self] timestamp in
+            guard let self else { return }
+            if !self.isPresented || step(self, max(0, timestamp - start)) {
+                self.stopAnimation()
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        glideTimer = timer
+        let link = view.displayLink(target: target, selector: #selector(DisplayLinkTarget.tick(_:)))
+        animationLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func startMorphGlide(from startRect: CGRect, to endRect: CGRect, startCornerRadius: CGFloat) {
+        // Analytic damped spring matching SwiftUI response: 0.36, dampingFraction: 0.86
+        animateFrames(destination: endRect, blocksInteraction: true) { controller, elapsed in
+            let raw = Self.dampedSpringStep(t: elapsed, omega: 2 * .pi / 0.36, zeta: 0.86)
+            let done = elapsed >= 0.65 || (elapsed > 0.25 && abs(1 - raw) < 0.002)
+                || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let progress = done ? 1 : min(max(raw, 0), 1)
+            let radius = startCornerRadius + (controller.targetCornerRadius - startCornerRadius) * progress
+            controller.setCardFrame(done ? endRect : Self.interpolateRect(from: startRect, to: endRect, t: raw))
+            controller.setMorphState(progress: progress, cornerRadius: radius, showSnapshot: !done)
+            return done
+        }
     }
 
     private func animateCalibration(to destination: CGRect) {
-        calibrationTimer?.invalidate()
-        guard let trackerPanel = panel else { return }
-
+        stopAnimation()
+        guard let trackerPanel = panel, let host = contentContainer else { return }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            trackerPanel.setFrame(destination, display: true)
+            setCardFrame(destination)
+            setMorphState(progress: 1, cornerRadius: targetCornerRadius, showSnapshot: false)
             return
         }
 
+        // Settings can appear in mid-flight. Continue from the current card and
+        // opacity instead of snapping the unfinished crossfade to its end.
         let startRect = trackerPanel.frame
-        let startTime = CACurrentMediaTime()
-        let duration: TimeInterval = 0.18
-
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isPresented else {
-                    self?.calibrationTimer?.invalidate()
-                    self?.calibrationTimer = nil
-                    return
-                }
-                let u = min(max((CACurrentMediaTime() - startTime) / duration, 0.0), 1.0)
-                // Cubic ease-out
-                let eased = 1.0 - pow(1.0 - u, 3.0)
-                let rect = Self.interpolateRect(from: startRect, to: destination, t: eased)
-                trackerPanel.setFrame(rect, display: true)
-                if u >= 1.0 {
-                    self.calibrationTimer?.invalidate()
-                    self.calibrationTimer = nil
-                }
-            }
+        let startProgress = host.morphProgress
+        let startRadius = host.layer?.cornerRadius ?? targetCornerRadius
+        animateFrames(destination: destination, blocksInteraction: true) { controller, elapsed in
+            let u = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : min(elapsed / 0.18, 1)
+            let eased = 1 - pow(1 - u, 3)
+            controller.setCardFrame(Self.interpolateRect(from: startRect, to: destination, t: eased))
+            let radius = startRadius + (controller.targetCornerRadius - startRadius) * eased
+            controller.setMorphState(
+                progress: startProgress + (1 - startProgress) * eased,
+                cornerRadius: radius,
+                showSnapshot: u < 1
+            )
+            return u >= 1
         }
-        RunLoop.main.add(timer, forMode: .common)
-        calibrationTimer = timer
     }
 
     private static func dampedSpringStep(t: Double, omega: Double, zeta: Double) -> Double {
@@ -604,7 +771,7 @@ public final class PermissionTrackingPanelController: NSObject {
     }
 
     private func trackSettingsWindowTick() {
-        guard isPresented, let trackerPanel = panel else { return }
+        guard isPresented, panel != nil else { return }
 
         guard let currentInfo = Self.findSystemSettingsWindow(preferredID: trackedWindowID) else {
             if trackedWindowID != nil {
@@ -618,17 +785,20 @@ public final class PermissionTrackingPanelController: NSObject {
             return
         }
 
-        // Detect system auth / Quit & Reopen modal sheets over System Settings
-        let modalVisible = Self.detectSystemModalOverSettings(
+        isOnCurrentSpace = currentInfo.isOnscreen
+        guard isOnCurrentSpace else {
+            hidePanels()
+            return
+        }
+
+        // Recheck before restoring visibility, including after a Space change.
+        detectedSystemModal = Self.detectSystemModalOverSettings(
             settingsPID: currentInfo.ownerPID,
             settingsWindowID: currentInfo.windowID,
             settingsFrame: currentInfo.frame
         )
-        if modalVisible != autoPausedForModal {
-            autoPausedForModal = modalVisible
-            pauseForModalIfNeeded(modalVisible)
-        }
-        if modalVisible {
+        if detectedSystemModal {
+            hidePanels()
             return
         }
 
@@ -643,34 +813,22 @@ public final class PermissionTrackingPanelController: NSObject {
             contentContainer?.setTimeoutFallbackVisible(false)
 
             let dest = computeBannerFrame(for: currentInfo.frame)
-            glideTimer?.invalidate()
-            glideTimer = nil
-            contentContainer?.setMorphProgress(1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
             animateCalibration(to: dest)
             updateVisibilityForFrontmostApp()
-            return
-        }
-
-        // If window exists on another Space (not on-screen), temporarily hide without tearing down tracking
-        if !currentInfo.isOnscreen {
-            trackerPanel.orderOut(nil)
             return
         }
 
         let moved = !currentInfo.frame.equalTo(lastSettingsFrame ?? .zero)
         if moved {
             // Immediately cancel any calibration ease so dragging tracks 1:1 with zero lag
-            calibrationTimer?.invalidate()
-            calibrationTimer = nil
-            glideTimer?.invalidate()
-            glideTimer = nil
-            contentContainer?.setMorphProgress(1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
+            stopAnimation()
+            setMorphState(progress: 1.0, cornerRadius: targetCornerRadius, showSnapshot: false)
 
             lastSettingsFrame = currentInfo.frame
             unchangedTickCount = 0
 
             let dest = computeBannerFrame(for: currentInfo.frame)
-            trackerPanel.setFrame(dest, display: true)
+            setCardFrame(dest)
 
             if !isFastPolling {
                 startWindowTracking(fast: true)
@@ -685,10 +843,12 @@ public final class PermissionTrackingPanelController: NSObject {
         updateVisibilityForFrontmostApp()
     }
 
+    private var isSuppressed: Bool {
+        isPausedForModal || detectedSystemModal || isPausedForPopover || !isOnCurrentSpace
+    }
+
     private func shouldBeVisibleForFrontmostApp() -> Bool {
-        if isPausedForModal {
-            return false
-        }
+        guard !isSuppressed else { return false }
         let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let ownID = Bundle.main.bundleIdentifier
         return (frontID == settingsBundleID) || (ownID != nil && frontID == ownID)
@@ -696,8 +856,8 @@ public final class PermissionTrackingPanelController: NSObject {
 
     private func updateVisibilityForFrontmostApp() {
         guard isPresented, let trackerPanel = panel else { return }
-        if isPausedForModal {
-            trackerPanel.orderOut(nil)
+        if isSuppressed {
+            hidePanels()
             return
         }
         if isDragging {
@@ -705,11 +865,11 @@ public final class PermissionTrackingPanelController: NSObject {
         }
 
         if shouldBeVisibleForFrontmostApp() {
-            if !trackerPanel.isVisible {
-                trackerPanel.orderFrontRegardless()
+            if !trackerPanel.isVisible || shadowPanel?.isVisible != true {
+                showPanels()
             }
         } else {
-            trackerPanel.orderOut(nil)
+            hidePanels()
         }
     }
 
@@ -732,17 +892,17 @@ public final class PermissionTrackingPanelController: NSObject {
         removeWorkspaceObservers()
         let center = NSWorkspace.shared.notificationCenter
 
-        activeAppObserver = center.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.updateVisibilityForFrontmostApp()
-            }
+        let generation = presentationGeneration
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.presentationGeneration == generation else { return }
+                    self.trackSettingsWindowTick()
+                }
+            })
         }
 
-        terminateObserver = center.addObserver(
+        workspaceObservers.append(center.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil,
             queue: .main
@@ -751,24 +911,83 @@ public final class PermissionTrackingPanelController: NSObject {
                   app.bundleIdentifier == "com.apple.systempreferences" else {
                 return
             }
+            let pid = app.processIdentifier
             Task { @MainActor in
-                self?.dismiss(animated: true) { [weak self] in
+                guard let self, self.presentationGeneration == generation,
+                      self.trackedSettingsPID == nil || self.trackedSettingsPID == pid else { return }
+                self.dismiss(animated: true) { [weak self] in
                     self?.onReturnTapped?()
                 }
             }
-        }
+        })
     }
 
     private func removeWorkspaceObservers() {
         let center = NSWorkspace.shared.notificationCenter
-        if let obs = activeAppObserver { center.removeObserver(obs); activeAppObserver = nil }
-        if let obs = terminateObserver { center.removeObserver(obs); terminateObserver = nil }
+        for observer in workspaceObservers { center.removeObserver(observer) }
+        workspaceObservers.removeAll()
     }
 
     private func stopTimers() {
         trackingTimer?.invalidate(); trackingTimer = nil
-        calibrationTimer?.invalidate(); calibrationTimer = nil
-        glideTimer?.invalidate(); glideTimer = nil
+        stopAnimation()
+        timeoutTask?.cancel()
+        timeoutTask = nil
+    }
+}
+
+// MARK: - Clamped Rounded Rect Path Helper
+
+private func makeClampedRoundedRectPath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath? {
+    guard !rect.isNull, !rect.isInfinite, rect.size.width > 0, rect.size.height > 0 else { return nil }
+    let clamped = min(max(cornerRadius, 0), rect.size.width / 2, rect.size.height / 2)
+    return CGPath(
+        roundedRect: rect,
+        cornerWidth: clamped,
+        cornerHeight: clamped,
+        transform: nil
+    )
+}
+
+// MARK: - Non-Interactive Shadow Host View
+
+@MainActor
+private final class TrackerShadowHostView: NSView {
+    private let shadowInset: CGFloat
+    private var currentCornerRadius: CGFloat = SnapCatTokens.Radius.trackerBanner
+
+    init(frame: NSRect, shadowInset: CGFloat) {
+        self.shadowInset = shadowInset
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.16
+        layer?.shadowRadius = 5
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+        updateShadowPath()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        updateShadowPath()
+    }
+
+    func setCornerRadius(_ radius: CGFloat) {
+        currentCornerRadius = radius
+        updateShadowPath()
+    }
+
+    func updateShadowPath() {
+        let rect = bounds.insetBy(dx: shadowInset, dy: shadowInset)
+        layer?.shadowPath = makeClampedRoundedRectPath(in: rect, cornerRadius: currentCornerRadius)
     }
 }
 
@@ -783,6 +1002,9 @@ private final class TrackerContentHostView: NSView {
     private let instructionLabel = NSTextField(labelWithString: "")
     private let dragRowView: TrackerDragRowNSView
     private let timeoutStack = NSStackView()
+    private lazy var timeoutSpacing = instructionLabel.trailingAnchor.constraint(
+        lessThanOrEqualTo: timeoutStack.leadingAnchor, constant: -8
+    )
     private let reopenButton = NSButton(title: "再次打开", target: nil, action: nil)
     private let closeButton = NSButton(title: "关闭", target: nil, action: nil)
 
@@ -820,6 +1042,8 @@ private final class TrackerContentHostView: NSView {
         addSubview(bannerContainer)
 
         // Snapshot layer (visible only during detach morph-glide crossfade)
+        // The detached row's intrinsic minimum must not widen the resting card.
+        snapshotView.sizingOptions = []
         snapshotView.wantsLayer = true
         snapshotView.translatesAutoresizingMaskIntoConstraints = false
         snapshotView.alphaValue = 0
@@ -837,6 +1061,7 @@ private final class TrackerContentHostView: NSView {
 
         instructionLabel.attributedStringValue = Self.makeInstructionText()
         instructionLabel.lineBreakMode = .byTruncatingTail
+        instructionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         instructionLabel.translatesAutoresizingMaskIntoConstraints = false
         bannerContainer.addSubview(instructionLabel)
 
@@ -881,7 +1106,7 @@ private final class TrackerContentHostView: NSView {
 
             instructionLabel.leadingAnchor.constraint(equalTo: arrowImageView.trailingAnchor, constant: 8),
             instructionLabel.centerYAnchor.constraint(equalTo: arrowImageView.centerYAnchor),
-            instructionLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeoutStack.leadingAnchor, constant: -8),
+            instructionLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
 
             timeoutStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             timeoutStack.centerYAnchor.constraint(equalTo: arrowImageView.centerYAnchor),
@@ -914,39 +1139,60 @@ private final class TrackerContentHostView: NSView {
         dragRowView.refreshAppearance()
     }
 
-    func setMorphProgress(_ progress: Double, cornerRadius: CGFloat, showSnapshot: Bool) {
-        layer?.cornerRadius = cornerRadius
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-        guard showSnapshot else {
-            snapshotView.alphaValue = 0
-            snapshotView.isHidden = true
-            bannerContainer.alphaValue = 1
-            snapshotView.layer?.filters = nil
-            bannerContainer.layer?.filters = nil
-            return
-        }
-
-        // Overlapping crossfade tied directly to spring progress:
-        // Snapshot: 1 → 0 across [0.0, 0.62], blur 0 → 4pt
-        // Banner:   0 → 1 across [0.16, 0.78], blur 4 → 0pt
-        // Midpoint ~0.39 keeps both ~53% visible — never an empty slab!
-        let snapFadeT = min(max(progress / 0.62, 0.0), 1.0)
-        let snapAlpha = 1.0 - snapFadeT
-        let bannerFadeT = min(max((progress - 0.16) / 0.62, 0.0), 1.0)
-
-        snapshotView.isHidden = snapAlpha <= 0.01
-        snapshotView.alphaValue = snapAlpha
-        bannerContainer.alphaValue = bannerFadeT
-
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let snapBlur = snapFadeT * 3.5
-            let bannerBlur = (1.0 - bannerFadeT) * 3.5
-            snapshotView.layer?.filters = Self.makeBlurFilter(radius: snapBlur)
-            bannerContainer.layer?.filters = Self.makeBlurFilter(radius: bannerBlur)
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint: NSPoint
+        if let superview {
+            localPoint = convert(point, from: superview)
         } else {
-            snapshotView.layer?.filters = nil
-            bannerContainer.layer?.filters = nil
+            localPoint = NSPoint(x: point.x - frame.origin.x, y: point.y - frame.origin.y)
         }
+        guard !bounds.isNull, !bounds.isInfinite, bounds.size.width > 0, bounds.size.height > 0, bounds.contains(localPoint) else {
+            return nil
+        }
+        let radius = layer?.cornerRadius ?? 0
+        if let path = makeClampedRoundedRectPath(in: bounds, cornerRadius: radius),
+           !path.contains(localPoint) {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
+    private(set) var morphProgress: Double = 1
+    private var isGlideInteractionBlocked = false
+
+    var hasActiveInteractionState: Bool {
+        dragRowView.hasActiveInteractionState || backButton.hasActiveInteractionState
+    }
+
+    func setGlideInteractionBlocked(_ blocked: Bool) {
+        isGlideInteractionBlocked = blocked
+        syncDragRowFlightBlock()
+    }
+
+    func resetInteractionState() {
+        dragRowView.resetInteractionState()
+        backButton.resetInteractionState()
+    }
+
+    func setMorphProgress(_ progress: Double, cornerRadius: CGFloat, showSnapshot: Bool) {
+        morphProgress = showSnapshot ? progress : 1
+        if layer?.cornerRadius != cornerRadius {
+            layer?.cornerRadius = cornerRadius
+        }
+        syncDragRowFlightBlock()
+
+        // Overlap both composited layers so the card never goes blank.
+        let snapAlpha = max(0, 1 - morphProgress / 0.55)
+        let bannerAlpha = min(max((morphProgress - 0.18) / (0.72 - 0.18), 0), 1)
+        snapshotView.isHidden = snapAlpha == 0
+        snapshotView.alphaValue = snapAlpha
+        bannerContainer.alphaValue = bannerAlpha
+    }
+
+    private func syncDragRowFlightBlock() {
+        dragRowView.isFlightBlocked = isGlideInteractionBlocked || morphProgress < 0.99
     }
 
     func setHasDropped(_ dropped: Bool) {
@@ -954,6 +1200,7 @@ private final class TrackerContentHostView: NSView {
     }
 
     func setTimeoutFallbackVisible(_ visible: Bool) {
+        timeoutSpacing.isActive = visible
         timeoutStack.isHidden = !visible
     }
 
@@ -982,13 +1229,6 @@ private final class TrackerContentHostView: NSView {
         return result
     }
 
-    private static func makeBlurFilter(radius: Double) -> [CIFilter]? {
-        guard radius > 0.15, let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
-        filter.setDefaults()
-        filter.setValue(radius, forKey: kCIInputRadiusKey)
-        return [filter]
-    }
-
     @objc private func handleReopen() {
         onReopenTapped()
     }
@@ -1001,6 +1241,13 @@ private final class TrackerContentHostView: NSView {
 /// Circular 28×28 `<` return button on the left of the drag dock.
 @MainActor
 private final class TrackerBackButtonView: NSView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // Route presses on the icon, text and stack to the interactive view itself.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
     var onTap: (() -> Void)?
     private let iconView = NSImageView()
     private var trackingArea: NSTrackingArea?
@@ -1030,6 +1277,15 @@ private final class TrackerBackButtonView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    var hasActiveInteractionState: Bool {
+        isHovered || alphaValue != 1.0
+    }
+
+    func resetInteractionState() {
+        isHovered = false
+        alphaValue = 1.0
     }
 
     func refreshAppearance() {
@@ -1073,6 +1329,13 @@ private final class TrackerBackButtonView: NSView {
 /// Native `NSDraggingSource` row representing `SnapCat` (`Bundle.main.bundleURL as NSURL`).
 @MainActor
 private final class TrackerDragRowNSView: NSView, NSDraggingSource {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // Route presses on the icon, text and stack to the interactive view itself.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
     private let contentStack = NSStackView()
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "SnapCat")
@@ -1081,6 +1344,22 @@ private final class TrackerDragRowNSView: NSView, NSDraggingSource {
     private var isDragging = false
     private var isHovered = false
     private var hasDropped = false
+    var isFlightBlocked = false {
+        didSet {
+            guard isFlightBlocked, !oldValue else { return }
+            if hasActiveInteractionState {
+                resetInteractionState()
+            }
+        }
+    }
+
+    var hasActiveInteractionState: Bool {
+        mouseDownPoint != nil
+            || isDragging
+            || isHovered
+            || contentStack.isHidden
+            || !CATransform3DIsIdentity(layer?.transform ?? CATransform3DIdentity)
+    }
 
     private let onDragStateChanged: (Bool) -> Void
     private let onDragDropped: () -> Void
@@ -1165,10 +1444,28 @@ private final class TrackerDragRowNSView: NSView, NSDraggingSource {
         trackingArea = area
     }
 
+    func resetInteractionState() {
+        let wasDragging = isDragging
+        isDragging = false
+        mouseDownPoint = nil
+        isHovered = false
+        contentStack.isHidden = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.removeAllAnimations()
+        layer?.transform = CATransform3DIdentity
+        CATransaction.commit()
+        refreshAppearance()
+        NSCursor.arrow.set()
+        if wasDragging {
+            onDragStateChanged(false)
+        }
+    }
+
     override func cursorUpdate(with event: NSEvent) {
-        if hasDropped {
+        if hasDropped || isFlightBlocked {
             NSCursor.arrow.set()
-        } else if isDragging {
+        } else if isDragging || mouseDownPoint != nil {
             NSCursor.closedHand.set()
         } else {
             NSCursor.openHand.set()
@@ -1176,39 +1473,51 @@ private final class TrackerDragRowNSView: NSView, NSDraggingSource {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !hasDropped else { return }
+        guard !hasDropped, !isFlightBlocked else { return }
         isHovered = true
         refreshAppearance()
         animateLift(up: true)
-        NSCursor.openHand.set()
+        cursorUpdate(with: event)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
         refreshAppearance()
         animateLift(up: false)
+        if !isDragging && mouseDownPoint == nil { NSCursor.arrow.set() }
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !hasDropped else { return }
-        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        guard !hasDropped, !isDragging, !isFlightBlocked else { return }
+        mouseDownPoint = event.locationInWindow
+        contentStack.isHidden = false
         NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !hasDropped, !isDragging, let downPoint = mouseDownPoint else { return }
-        let current = convert(event.locationInWindow, from: nil)
+        guard !hasDropped, !isDragging, !isFlightBlocked, let downPoint = mouseDownPoint else { return }
+        let current = event.locationInWindow
         let dist = hypot(current.x - downPoint.x, current.y - downPoint.y)
-        guard dist >= 3.0 else { return }
+        guard dist >= 2.0 else { return }
 
         beginBundleDrag(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isDragging else { return } // AppKit completes a live session in draggingSession(_:endedAt:operation:).
+        resetPress(at: event.locationInWindow)
+    }
+
+    private func resetPress(at windowPoint: NSPoint?) {
+        let wasDragging = isDragging
+        isDragging = false
         mouseDownPoint = nil
-        if isHovered && !hasDropped {
-            NSCursor.openHand.set()
-        }
+        contentStack.isHidden = false
+        isHovered = !hasDropped && !isFlightBlocked && (windowPoint.map { bounds.contains(convert($0, from: nil)) } ?? false)
+        refreshAppearance()
+        animateLift(up: isHovered)
+        (isHovered ? NSCursor.openHand : NSCursor.arrow).set()
+        if wasDragging { onDragStateChanged(false) }
     }
 
     private func beginBundleDrag(with event: NSEvent) {
@@ -1290,19 +1599,10 @@ private final class TrackerDragRowNSView: NSView, NSDraggingSource {
         operation: NSDragOperation
     ) {
         Task { @MainActor in
-            self.isDragging = false
-            self.mouseDownPoint = nil
-            self.contentStack.isHidden = false
-            self.onDragStateChanged(false)
-            if operation != [] && self.shouldAcceptDrop(screenPoint) {
-                self.hasDropped = true
-                self.refreshAppearance()
-                self.onDragDropped()
-            } else {
-                // Dropped onto Finder or outside System Settings' right list — stay draggable!
-                self.hasDropped = false
-                self.refreshAppearance()
-            }
+            let accepted = !operation.isEmpty && self.shouldAcceptDrop(screenPoint)
+            self.hasDropped = accepted
+            self.resetPress(at: self.window?.convertPoint(fromScreen: screenPoint))
+            if accepted { self.onDragDropped() }
         }
     }
 }

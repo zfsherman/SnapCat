@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Inline preferences workbench rendered inside the morphing 520pt popover.
 public struct InlinePreferencesView: View {
+    @Environment(\.popoverAppearance) private var palette
     public let tab: WorkbenchTab
     public let settings: AppSettings
     public let permissions: PermissionSnapshot
@@ -18,8 +19,6 @@ public struct InlinePreferencesView: View {
     public let onUpdateSettings: (@escaping (inout AppSettings) -> Void) -> Void
     public let onRequestPermission: (PermissionKind, CGRect?) -> Void
     public let onRelaunchAndContinue: () -> Void
-
-    @State private var isScreenshotHotkeyFocusedOrHovered = false
 
     public init(
         tab: WorkbenchTab,
@@ -76,9 +75,9 @@ public struct InlinePreferencesView: View {
 
     private var generalTabContent: some View {
         VStack(alignment: .leading, spacing: 24) {
-            // Section 1: Output directory & live timestamp preview
+            // Section 1: Output directory
             VStack(alignment: .leading, spacing: 8) {
-                Text("输出目录与命名预览")
+                Text("输出目录")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(SnapCatTokens.primaryInk)
 
@@ -103,16 +102,8 @@ public struct InlinePreferencesView: View {
                             .foregroundStyle(SnapCatTokens.primaryInk)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                    .fill(SnapCatTokens.keycapTop)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                    .strokeBorder(SnapCatTokens.controlBorder, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PopoverButtonStyle())
                     .help("将截图与录屏快捷键恢复为默认值")
                 }
 
@@ -120,22 +111,19 @@ public struct InlinePreferencesView: View {
                     HotkeyRecorderView(
                         title: "开始截图",
                         symbolName: "camera.viewfinder",
-                        symbolColor: SnapCatTokens.viewfinderBlue,
+                        symbolColor: palette.camera,
                         binding: settings.screenshotHotkey,
                         isRecording: activeHotkeyRecorder == .screenshot,
                         errorMessage: hotkeyError[.screenshot],
                         onRecordingChanged: { recording in
                             onHotkeyRecorderChanged(recording ? .screenshot : nil)
-                        },
-                        onHoverOrFocusChanged: { active in
-                            isScreenshotHotkeyFocusedOrHovered = active
                         }
                     )
 
                     HotkeyRecorderView(
                         title: "开始录屏",
                         symbolName: "record.circle",
-                        symbolColor: SnapCatTokens.recordingSymbol,
+                        symbolColor: palette.record,
                         binding: settings.recordingHotkey,
                         isRecording: activeHotkeyRecorder == .recording,
                         errorMessage: hotkeyError[.recording],
@@ -151,43 +139,26 @@ public struct InlinePreferencesView: View {
     private var outputDirectoryCard: some View {
         let dirURL = settings.defaultOutputDirectoryURL
         let breadcrumb = OutputPathManager.localizedBreadcrumb(for: dirURL)
-        let previewExt = isScreenshotHotkeyFocusedOrHovered ? "png" : "mp4"
 
         return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                Button(action: onChooseOutputDirectory) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 19, weight: .regular))
-                            .foregroundStyle(SnapCatTokens.viewfinderBlue)
-                            .accessibilityHidden(true)
+            Button(action: onChooseOutputDirectory) {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 19, weight: .regular))
+                        .foregroundStyle(palette.camera)
+                        .accessibilityHidden(true)
 
-                        Text(breadcrumb)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(SnapCatTokens.primaryInk)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(dirURL.path)
-                .accessibilityLabel("默认输出目录：\(dirURL.path)")
-                .accessibilityHint("点击更改保存文件夹")
-
-                TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                    let filename = Self.previewFilename(for: context.date, fileExtension: previewExt)
-                    Text(filename)
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                        .foregroundStyle(SnapCatTokens.secondaryInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(SnapCatTokens.surfaceWell)
-                        )
-                        .accessibilityLabel("文件命名示例：\(filename)")
+                    Text(breadcrumb)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SnapCatTokens.primaryInk)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
+            .buttonStyle(.plain)
+            .help(dirURL.path)
+            .accessibilityLabel("默认输出目录：\(dirURL.path)")
+            .accessibilityHint("点击更改保存文件夹")
 
             Spacer(minLength: 8)
 
@@ -195,18 +166,10 @@ public struct InlinePreferencesView: View {
                 regularToolbarButton(title: "更改…", action: onChooseOutputDirectory)
                 regularToolbarButton(title: "打开", action: onOpenOutputDirectory)
             }
+            .fixedSize()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
-        .frame(minHeight: 100)
-        .background(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .fill(SnapCatTokens.groupSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-        )
+        .padding(16)
+        .background(PopoverGroupSurface())
     }
 
     private func regularToolbarButton(title: String, action: @escaping () -> Void) -> some View {
@@ -216,33 +179,8 @@ public struct InlinePreferencesView: View {
                 .foregroundStyle(SnapCatTokens.primaryInk)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                        .fill(SnapCatTokens.keycapTop)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                        .strokeBorder(SnapCatTokens.controlBorder, lineWidth: 1)
-                )
         }
-        .buttonStyle(.plain)
-    }
-
-    private static func previewFilename(for date: Date, fileExtension: String) -> String {
-        let components = Calendar(identifier: .gregorian).dateComponents(
-            [.year, .month, .day, .hour, .minute, .second],
-            from: date
-        )
-        let ts = String(
-            format: "%04d-%02d-%02d_%02d-%02d-%02d",
-            components.year ?? 2026,
-            components.month ?? 12,
-            components.day ?? 29,
-            components.hour ?? 14,
-            components.minute ?? 36,
-            components.second ?? 0
-        )
-        return "SnapCat_\(ts).\(fileExtension)"
+        .buttonStyle(PopoverButtonStyle())
     }
 
     // MARK: - 录屏与音频 (Recording & Audio)
@@ -255,12 +193,21 @@ public struct InlinePreferencesView: View {
         return microphones.first(where: { $0.isDefault })?.name ?? microphones.first?.name
     }
 
+    #if SWIFT_PACKAGE && DEBUG
+    @Environment(\.motionSample) private var motionSample
+    #endif
+
     private var recordingTabContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             LiveRecordingPreviewView(
                 settings: settings,
                 selectedMicrophoneName: selectedMicrophoneName
             )
+            #if SWIFT_PACKAGE && DEBUG
+            .transaction(value: settings) { transaction in
+                motionSample?("incoming", transaction.animation == nil ? 0 : 1)
+            }
+            #endif
 
             HStack(alignment: .top, spacing: 12) {
                 // Left column: 视频与画面 (238 × 240)
@@ -340,14 +287,7 @@ public struct InlinePreferencesView: View {
             )
         }
         .frame(height: 240)
-        .background(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .fill(SnapCatTokens.groupSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-        )
+        .background(PopoverGroupSurface())
     }
 
     private var audioOptionsCard: some View {
@@ -395,20 +335,14 @@ public struct InlinePreferencesView: View {
             .frame(height: 120, alignment: .topLeading)
         }
         .frame(height: 240)
-        .background(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .fill(SnapCatTokens.groupSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-        )
+        .background(PopoverGroupSurface())
     }
 
     private var rowDivider: some View {
         Rectangle()
-            .fill(SnapCatTokens.hairline)
-            .frame(height: 1)
+            .fill(palette.divider)
+            .frame(height: palette.pixel)
+            .frame(height: 1, alignment: .top)
             .padding(.horizontal, 14)
     }
 
@@ -435,6 +369,7 @@ public struct SnapCatSwitch: View {
     public let onToggle: (Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.popoverAppearance) private var palette
 
     public init(isOn: Bool, label: String, onToggle: @escaping (Bool) -> Void) {
         self.isOn = isOn
@@ -446,29 +381,15 @@ public struct SnapCatSwitch: View {
         Button {
             onToggle(!isOn)
         } label: {
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(isOn ? SnapCatTokens.accentPrimary : SnapCatTokens.toggleOffFill)
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                isOn ? Color.clear : SnapCatTokens.toggleOffStroke,
-                                lineWidth: 1.5
-                            )
-                    )
-                    .frame(width: 34, height: 21)
-
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 15, height: 15)
-                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.18), radius: 1, x: 0, y: 1)
-                    .offset(x: isOn ? 16 : 3)
-            }
-            .frame(width: 34, height: 21)
-            .contentShape(Rectangle())
+            Capsule(style: .continuous)
+                .fill(isOn ? SnapCatTokens.accentPrimary : SnapCatTokens.toggleOffFill)
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(isOn ? Color.clear : SnapCatTokens.toggleOffStroke, lineWidth: 1.5)
+                }
+                .frame(width: 34, height: 21)
         }
-        .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: isOn)
+        .buttonStyle(SwitchPressStyle(isOn: isOn, label: label, reduceMotion: reduceMotion || palette.reduceMotion))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue(isOn ? "已开启" : "已关闭")
@@ -476,13 +397,49 @@ public struct SnapCatSwitch: View {
     }
 }
 
-private struct FPSSegmentedControl: View {
+struct SwitchThumb: Equatable {
+    let width: CGFloat
+    let x: CGFloat
+
+    init(isOn: Bool, pressed: Bool, reduceMotion: Bool) {
+        width = pressed && !reduceMotion ? 18 : 15
+        x = isOn ? 34 - 3 - width : 3
+    }
+}
+
+private struct SwitchPressStyle: ButtonStyle {
+    let isOn: Bool
+    let label: String
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let thumb = SwitchThumb(isOn: isOn, pressed: configuration.isPressed, reduceMotion: reduceMotion)
+        configuration.label
+            .overlay(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(.white)
+                    .frame(width: thumb.width, height: 15)
+                    .shadow(color: Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255).opacity(0.18), radius: 1, y: 1)
+                    #if SWIFT_PACKAGE && DEBUG
+                    .modifier(MotionSample(name: label, x: thumb.x))
+                    #endif
+                    .offset(x: thumb.x)
+            }
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: thumb)
+    }
+}
+
+struct FPSSegmentedControl: View {
     let selection: RecordingFPS
     let onSelect: (RecordingFPS) -> Void
 
+    @Environment(\.popoverAppearance) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @Namespace private var pillNamespace
+
+    static func offset(for fps: RecordingFPS) -> CGFloat {
+        fps == .fps30 ? 0 : 62
+    }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -496,23 +453,8 @@ private struct FPSSegmentedControl: View {
                     Text(option.displayLabel)
                         .font(.system(size: 12, weight: isSelected ? .medium : .regular))
                         .monospacedDigit()
-                        .foregroundStyle(isSelected ? SnapCatTokens.primaryInk : SnapCatTokens.secondaryInk)
+                        .foregroundStyle(isSelected ? SnapCatTokens.primaryInk : palette.secondary)
                         .frame(width: 60, height: 24)
-                        .background {
-                            if isSelected {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(SnapCatTokens.segmentThumb)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(
-                                                colorScheme == .dark ? Color.white.opacity(0.08) : SnapCatTokens.hairline,
-                                                lineWidth: 0.8
-                                            )
-                                    )
-                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 2, x: 0, y: 1)
-                                    .matchedGeometryEffect(id: "fps-thumb", in: pillNamespace)
-                            }
-                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -520,12 +462,20 @@ private struct FPSSegmentedControl: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .background(alignment: .leading) {
+            PopoverControlSurface(radius: 6)
+                .frame(width: 60, height: 24)
+                #if SWIFT_PACKAGE && DEBUG
+                .modifier(MotionSample(name: "fps", x: Self.offset(for: selection)))
+                #endif
+                .offset(x: Self.offset(for: selection))
+        }
         .padding(2)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(SnapCatTokens.segmentTrack)
         )
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selection)
+        .animation(reduceMotion || palette.reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 1), value: selection)
     }
 }
 
@@ -596,3 +546,34 @@ private struct NativeMicrophonePopUpButton: NSViewRepresentable {
         }
     }
 }
+
+#if SWIFT_PACKAGE && DEBUG
+// Sample the same animatable input and transaction as the adjacent offset.
+// Geometry readers report only layout endpoints for composited transforms.
+@MainActor
+final class MotionRecorder {
+    var samples: [String: [CGFloat]] = [:]
+    func callAsFunction(_ name: String, _ value: CGFloat) {
+        if samples[name]?.last != value { samples[name, default: []].append(value) }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var motionSample: MotionRecorder?
+}
+
+struct MotionSample: ViewModifier, Animatable {
+    let name: String
+    nonisolated var x: CGFloat
+    @Environment(\.motionSample) private var sample
+
+    nonisolated var animatableData: CGFloat {
+        get { x }
+        set { x = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.onChange(of: x, initial: true) { _, value in sample?(name, value) }
+    }
+}
+#endif

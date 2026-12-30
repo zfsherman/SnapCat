@@ -142,7 +142,8 @@ public final class AppCoordinator: SnapCatAppActions {
         }
 
         // 2. Wire reactive callbacks.
-        settingsStore.onRecentCapturesPruned = { [weak self] _ in
+        settingsStore.onRecentCapturesPruned = { [weak self] removed in
+            Task { await ThumbnailLoader.shared.evict(removed) }
             self?.statusBarController?.refreshContent()
         }
 
@@ -170,6 +171,7 @@ public final class AppCoordinator: SnapCatAppActions {
 
         // 4. Create Status Bar Controller.
         statusBarController = StatusBarController(actions: self)
+        statusBarController?.permissionTracker = permissionTracker
 
         // 5. Subscribe to app activation and audio device changes.
         registerNotificationObservers()
@@ -423,31 +425,53 @@ public final class AppCoordinator: SnapCatAppActions {
         }
     }
 
+    // Keep Finder and window effects replaceable without launching either in tests.
+    struct FinderActions {
+        var open: (URL) -> Bool
+        var reveal: (URL) -> Void
+        var closePopover: () -> Void
+        var showError: (String) -> Void
+    }
+
+    lazy var finderActions = FinderActions(
+        open: { NSWorkspace.shared.open($0) },
+        reveal: { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+        closePopover: { [weak self] in self?.statusBarController?.closePopover() },
+        showError: { [weak self] message in
+            self?.toastController.show(
+                message: message,
+                iconName: "exclamationmark.triangle.fill",
+                isError: true
+            )
+        }
+    )
+
     public func revealInFinder(_ url: URL) {
         let standardized = url.standardizedFileURL
         guard isRegularFile(at: standardized) else {
             handleMissingRecentFile()
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([standardized])
+        finderActions.reveal(standardized)
+        finderActions.closePopover()
     }
 
     public func openOutputDirectory() {
         let dirURL = settings.defaultOutputDirectoryURL.standardizedFileURL
         var isDir: ObjCBool = false
-        if !FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir) {
+        if !FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir) || !isDir.boolValue {
             do {
                 try OutputPathManager.ensureDirectoryExists(at: dirURL)
             } catch {
-                toastController.show(
-                    message: error.localizedDescription,
-                    iconName: "exclamationmark.triangle.fill",
-                    isError: true
-                )
+                finderActions.showError(error.localizedDescription)
                 return
             }
         }
-        NSWorkspace.shared.open(dirURL)
+        guard finderActions.open(dirURL) else {
+            finderActions.showError("无法打开输出目录，请检查路径和访问权限。")
+            return
+        }
+        finderActions.closePopover()
     }
 
     // MARK: - Settings Mutations
@@ -562,23 +586,16 @@ public final class AppCoordinator: SnapCatAppActions {
             permissions = permissionService.currentSnapshot()
             statusBarController?.refreshContent()
 
-            let opened = permissionService.openScreenRecordingSystemSettings()
-            if !opened {
-                toastController.show(
-                    message: "请在“系统设置”的“隐私与安全性”中开启 SnapCat。",
-                    iconName: "exclamationmark.triangle.fill",
-                    isError: true
-                )
-            }
-
             let anchorFallback = statusBarController?.popoverScreenFrame
-            statusBarController?.setScreenRowDetached(true)
             permissionTracker.present(
                 sourceRowScreenRect: sourceRowScreenRect,
                 anchorFallbackRect: anchorFallback
             )
-
+            // Release the high-level menu immediately. The tracker now owns the wait.
+            statusBarController?.closePopover()
+            statusBarController?.setScreenRowDetached(false)
             ensurePermissionPollingRunning()
+            openScreenRecordingSettingsInFront()
 
         case .microphone:
             let authStatus = permissionService.microphoneAuthorizationStatus()
@@ -1092,21 +1109,32 @@ public final class AppCoordinator: SnapCatAppActions {
 
     // MARK: - Private: Screenshot Helpers
 
-    private func handleScreenshotOutcome(_ outcome: ScreenshotFlowOutcome) {
+    lazy var refreshScreenshotHistory: () -> Void = { [weak self] in
+        self?.statusBarController?.refreshContent()
+    }
+
+    lazy var showScreenshotFeedback: (String, URL?) -> Void = { [weak self] message, url in
+        guard let url else {
+            self?.toastController.show(message: message)
+            return
+        }
+        self?.toastController.showSaved(message: message, fileURL: url) { [weak self] targetURL in
+            self?.revealInFinder(targetURL)
+        }
+    }
+
+    func handleScreenshotOutcome(_ outcome: ScreenshotFlowOutcome) {
         switch outcome {
         case .copiedToClipboard:
-            // Clipboard-only captures are NEVER written to recentCaptures.
-            toastController.show(message: "截图已复制")
+            showScreenshotFeedback("截图已复制（自动保存失败）", nil)
 
-        case .savedToFile(let url, let pixelSize, _):
-            settingsStore.recordSavedCapture(
-                kind: .screenshot,
-                fileURL: url,
-                pixelSize: pixelSize
-            )
-            statusBarController?.refreshContent()
-            toastController.showSaved(message: "截图已保存", fileURL: url) { [weak self] targetURL in
-                self?.revealInFinder(targetURL)
+        case .copiedAndSaved(let url, let pixelSize, _), .savedToFile(let url, let pixelSize, _):
+            settingsStore.recordSavedCapture(kind: .screenshot, fileURL: url, pixelSize: pixelSize)
+            refreshScreenshotHistory()
+            if case .copiedAndSaved = outcome {
+                showScreenshotFeedback("截图已复制并保存", url)
+            } else {
+                showScreenshotFeedback("截图已保存", url)
             }
 
         case .failed(let message):
@@ -1279,15 +1307,21 @@ public final class AppCoordinator: SnapCatAppActions {
         permissions = permissionService.currentSnapshot()
         statusBarController?.refreshContent()
 
-        let opened = permissionService.openScreenRecordingSystemSettings()
-        if !opened {
+        ensurePermissionPollingRunning()
+        openScreenRecordingSettingsInFront()
+    }
+
+    private func openScreenRecordingSettingsInFront() {
+        if permissionService.openScreenRecordingSystemSettings() {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences")
+                .first?.activate(options: [.activateAllWindows])
+        } else {
             toastController.show(
                 message: "请在“系统设置”的“隐私与安全性”中开启 SnapCat。",
                 iconName: "exclamationmark.triangle.fill",
                 isError: true
             )
         }
-        ensurePermissionPollingRunning()
     }
 
     private func handlePermissionTrackerDragDropped() {
@@ -1401,14 +1435,13 @@ public final class AppCoordinator: SnapCatAppActions {
         availableMicrophones = permissionService.availableAudioInputDevices()
     }
 
-    private func handleMissingRecentFile() {
-        toastController.show(
-            message: "找不到文件。",
-            iconName: "exclamationmark.triangle.fill",
-            isError: true
-        )
+    public func pruneMissingRecentCaptures() {
         settingsStore.pruneMissingRecentCaptures()
-        statusBarController?.refreshContent()
+    }
+
+    private func handleMissingRecentFile() {
+        finderActions.showError("找不到文件。")
+        pruneMissingRecentCaptures()
     }
 
     private func isRegularFile(at url: URL) -> Bool {
@@ -1427,6 +1460,7 @@ public final class AppCoordinator: SnapCatAppActions {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.pruneMissingRecentCaptures()
                 self?.refreshPermissionsNow()
             }
         }

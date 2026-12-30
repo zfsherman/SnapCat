@@ -208,6 +208,15 @@ public final class RecordingFlowController: RecordingFlowControlling {
         refresh()
     }
 
+    fileprivate var activeResizeHandle: SelectionHandle? { drag?.handle }
+    fileprivate var isDragging: Bool { drag != nil }
+    fileprivate var isInteractive: Bool { draft?.checking != true && directoryPanel == nil }
+
+    fileprivate func hoverHandle(on canvas: PrepCanvas, at point: CGPoint) -> SelectionHandle? {
+        guard drag == nil, selection?.canvas === canvas else { return nil }
+        return selection?.handle(at: point)
+    }
+
     fileprivate func press(on canvas: PrepCanvas, at point: CGPoint) {
         guard let draft, !draft.checking, directoryPanel == nil, !canvas.overBar(point) else { return }
         if draft.mode == .fullScreen {
@@ -215,7 +224,7 @@ public final class RecordingFlowController: RecordingFlowControlling {
             return
         }
         draft.clearError()
-        let handle = selection?.canvas === canvas ? selection?.handle(at: point) : nil
+        let handle = hoverHandle(on: canvas, at: point)
         drag = PrepDrag(start: point, before: selection, handle: handle)
         activeCanvas = canvas
         canvas.window?.makeKey()
@@ -289,6 +298,11 @@ public final class RecordingFlowController: RecordingFlowControlling {
             let canvas = panel.canvas
             canvas.bar.isHidden = canvas !== activeCanvas || countdown != nil
             canvas.update(selection: selection, countdown: countdown, full: draft?.mode == .fullScreen)
+        }
+        if drag == nil, let canvas = canvasAtPointer {
+            canvas.updateCursor(at: SelectionGeometry.displayLocalPoint(
+                fromAppKitGlobalPoint: NSEvent.mouseLocation, displayFrame: canvas.displayFrame
+            ))
         }
     }
 
@@ -440,22 +454,8 @@ private struct PrepSelection {
         locked = true
     }
 
-    var anchors: [(SelectionHandle, CGPoint)] {
-        let r = rect
-        return [
-            (.topLeft, CGPoint(x: r.minX, y: r.minY)), (.top, CGPoint(x: r.midX, y: r.minY)),
-            (.topRight, CGPoint(x: r.maxX, y: r.minY)), (.right, CGPoint(x: r.maxX, y: r.midY)),
-            (.bottomRight, CGPoint(x: r.maxX, y: r.maxY)), (.bottom, CGPoint(x: r.midX, y: r.maxY)),
-            (.bottomLeft, CGPoint(x: r.minX, y: r.maxY)), (.left, CGPoint(x: r.minX, y: r.midY))
-        ]
-    }
-
     func handle(at point: CGPoint) -> SelectionHandle? {
-        guard locked else { return nil }
-        func distance(_ anchor: CGPoint) -> CGFloat { hypot(anchor.x - point.x, anchor.y - point.y) }
-        guard let nearest = anchors.min(by: { distance($0.1) < distance($1.1) }),
-              distance(nearest.1) <= 9 else { return nil }
-        return nearest.0
+        locked ? SelectionHandle.hitTest(point, in: rect) : nil
     }
 }
 
@@ -498,12 +498,33 @@ private final class PrepPanel: NSPanel {
     }
 }
 @MainActor
-private final class PrepCanvas: NSView {
+final class PrepBarRegions {
+    var capsule = CGRect.zero
+    var error = CGRect.zero
+}
+
+@MainActor
+final class PrepBarHost: NSHostingView<RecordingPrepBarView> {
+    // NSView.hitTest receives superview coordinates, as does PrepCanvas.overBar.
+    func containsSurface(_ point: CGPoint) -> Bool {
+        guard !isHidden, frame.contains(point) else { return false }
+        let local = convert(point, from: superview)
+        let regions = rootView.regions
+        return regions.capsule.contains(local) || regions.error.contains(local)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        containsSurface(point) ? super.hitTest(point) : nil
+    }
+}
+
+@MainActor
+final class PrepCanvas: NSView {
     let id: CGDirectDisplayID
     let screen: NSScreen
     let displayFrame: CGRect
     weak var flow: RecordingFlowController?
-    let bar: NSHostingView<RecordingPrepBarView>
+    let bar: PrepBarHost
     private var cutout: CGRect?
     private var anchors: [CGPoint] = []
     private var label = ""
@@ -517,25 +538,30 @@ private final class PrepCanvas: NSView {
         self.id = id
         displayFrame = screen.frame
         flow = draft.flow
-        bar = NSHostingView(rootView: RecordingPrepBarView(draft: draft, screenWidth: screen.frame.width))
+        bar = PrepBarHost(rootView: RecordingPrepBarView(
+            draft: draft, screenWidth: screen.frame.width, regions: PrepBarRegions()
+        ))
+        bar.sizingOptions = []
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
         bar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bar)
         NSLayoutConstraint.activate([
+            bar.widthAnchor.constraint(equalToConstant: min(984, screen.frame.width - 24)),
+            bar.heightAnchor.constraint(equalToConstant: 112),
             bar.centerXAnchor.constraint(equalTo: centerXAnchor),
             bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -40)
         ])
         addTrackingArea(NSTrackingArea(
-            rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+            rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
             owner: self
         ))
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func overBar(_ point: CGPoint) -> Bool { !bar.isHidden && bar.frame.contains(point) }
+    func overBar(_ point: CGPoint) -> Bool { bar.containsSurface(point) }
 
-    func update(selection: PrepSelection?, countdown: Int?, full: Bool) {
+    fileprivate func update(selection: PrepSelection?, countdown: Int?, full: Bool) {
         self.countdown = countdown
         self.full = full
         needsDisplay = true
@@ -553,7 +579,7 @@ private final class PrepCanvas: NSView {
             cutout = selection.rect
         }
         guard selection.canvas === self else { return }
-        if selection.locked && !full { anchors = selection.anchors.map(\.1) }
+        if selection.locked && !full { anchors = SelectionHandle.anchors(selection.rect).map(\.1) }
         let size = selection.window?.frame.size ?? selection.rect.size
         let prefix = selection.window.map { "\($0.ownerName) · " } ?? ""
         label = "\(prefix)\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
@@ -581,26 +607,49 @@ private final class PrepCanvas: NSView {
         if flow?.nudge(delta, on: self) != true { super.keyDown(with: event) }
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        let point = location(event)
-        guard !overBar(point) else {
-            NSCursor.arrow.set()
-            return
-        }
-        flow?.hover(on: self, at: point)
-        let cursor: NSCursor = if full || countdown != nil {
-            .arrow
-        } else if anchors.contains(where: { hypot(point.x - $0.x, point.y - $0.y) <= 9 }) {
-            .openHand
-        } else {
-            .crosshair
-        }
-        cursor.set()
+    func cursor(at point: CGPoint, resizing: SelectionHandle?, dragging: Bool) -> NSCursor {
+        if full || countdown != nil { return .arrow }
+        if let resizing { return resizing.resizeCursor }
+        if dragging { return .crosshair }
+        if overBar(point) || flow?.isInteractive != true { return .arrow }
+        return flow?.hoverHandle(on: self, at: point)?.resizeCursor ?? .crosshair
     }
 
-    override func mouseDown(with event: NSEvent) { flow?.press(on: self, at: location(event)) }
-    override func mouseDragged(with event: NSEvent) { flow?.move(on: self, to: location(event)) }
-    override func mouseUp(with event: NSEvent) { flow?.release(on: self, at: location(event)) }
+    func updateCursor(at point: CGPoint) {
+        cursor(at: point, resizing: flow?.activeResizeHandle, dragging: flow?.isDragging == true).set()
+    }
+
+    override func resetCursorRects() {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if bounds.contains(point) { updateCursor(at: point) }
+    }
+
+    override func cursorUpdate(with event: NSEvent) { updateCursor(at: location(event)) }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = location(event)
+        if !overBar(point) { flow?.hover(on: self, at: point) }
+        updateCursor(at: point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = location(event)
+        flow?.press(on: self, at: point)
+        updateCursor(at: point)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = location(event)
+        flow?.move(on: self, to: point)
+        updateCursor(at: point)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = location(event)
+        flow?.release(on: self, at: point)
+        updateCursor(at: point)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()

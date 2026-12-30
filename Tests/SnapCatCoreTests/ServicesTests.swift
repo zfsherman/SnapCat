@@ -298,6 +298,48 @@ final class ServicesTests: XCTestCase {
     }
 
     @MainActor
+    func testRuntimePruningPersistsSurvivorsAndOnlyReportsNewlyMissingFiles() throws {
+        let defaults = makeIsolatedUserDefaults()
+        let directory = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SettingsStore(userDefaults: defaults, keyPrefix: "runtime.")
+        let items = try ["first.png", "movie.mp4", "last.png"].map { name in
+            let url = directory.appendingPathComponent(name)
+            try Data([1]).write(to: url)
+            return try XCTUnwrap(store.recordSavedCapture(
+                kind: name.hasSuffix(".mp4") ? .recording : .screenshot,
+                fileURL: url, pixelSize: PixelSize(width: 1, height: 1)
+            ))
+        }
+        // Read raw persistence so launch-time filtering cannot hide a missed write.
+        func persistedIDs() throws -> [UUID] {
+            let data = try XCTUnwrap(defaults.data(forKey: "runtime.recentCaptures"))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode([RecentCaptureItem].self, from: data).map(\.id)
+        }
+
+        var callbacks: [[RecentCaptureItem]] = []
+        store.onRecentCapturesPruned = { callbacks.append($0) }
+        XCTAssertTrue(store.pruneMissingRecentCaptures().isEmpty)
+        XCTAssertTrue(callbacks.isEmpty)
+
+        try FileManager.default.removeItem(at: items[1].fileURL)
+        XCTAssertEqual(store.pruneMissingRecentCaptures(), [items[1]])
+        XCTAssertEqual(store.recentCaptures, [items[2], items[0]])
+        XCTAssertEqual(try persistedIDs(), [items[2].id, items[0].id])
+        XCTAssertEqual(callbacks, [[items[1]]])
+
+        try FileManager.default.removeItem(at: items[0].fileURL)
+        try FileManager.default.removeItem(at: items[2].fileURL)
+        XCTAssertEqual(store.pruneMissingRecentCaptures(), [items[2], items[0]])
+        XCTAssertTrue(store.recentCaptures.isEmpty)
+        XCTAssertEqual(try persistedIDs(), [])
+        XCTAssertTrue(store.pruneMissingRecentCaptures().isEmpty)
+        XCTAssertEqual(callbacks, [[items[1]], [items[2], items[0]]])
+    }
+
+    @MainActor
     func testSettingsStorePermissionHandoffLifecycle() {
         let defaults = makeIsolatedUserDefaults()
         let store = SettingsStore(userDefaults: defaults, keyPrefix: "test.handoff.")

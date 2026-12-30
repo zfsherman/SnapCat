@@ -13,7 +13,7 @@ public enum SnapCatTokens {
         }
     }
 
-    private static func hex(_ value: UInt32, alpha: CGFloat = 1.0) -> NSColor {
+    fileprivate static func hex(_ value: UInt32, alpha: CGFloat = 1.0) -> NSColor {
         let r = CGFloat((value >> 16) & 0xFF) / 255.0
         let g = CGFloat((value >> 8) & 0xFF) / 255.0
         let b = CGFloat(value & 0xFF) / 255.0
@@ -22,11 +22,11 @@ public enum SnapCatTokens {
 
     // MARK: - Surfaces & Hairlines
 
-    /// Main opaque surface: popover, workbench, attribute panel.
+    /// Opaque surface for standalone panels and tools.
     public static let surfaceNS = dynamic(light: hex(0xFFFFFF), dark: hex(0x1A1C20))
     public static let surface = Color(nsColor: surfaceNS)
 
-    /// Secondary recessed well: filename preview, micro-preview well, drag source row (light).
+    /// Secondary recessed well: micro-preview well, drag source row (light).
     public static let surfaceWellNS = dynamic(light: hex(0xF7F8FA), dark: hex(0x131417))
     public static let surfaceWell = Color(nsColor: surfaceWellNS)
 
@@ -161,29 +161,42 @@ public enum SnapCatTokens {
         public static let thumbnail: CGFloat = 8
         public static let navTrack: CGFloat = 9
         public static let keycap: CGFloat = 9
-        public static let heroTile: CGFloat = 10
+        public static let heroTile: CGFloat = 11
         public static let group: CGFloat = 12
-        public static let popover: CGFloat = 14
+        public static let popover: CGFloat = 20
         public static let trackerBanner: CGFloat = 16
     }
 
     public enum PopoverSize {
         public static let menuWidth: CGFloat = 368
-        public static let menuPopulatedHeight: CGFloat = 510
-        public static let menuEmptyHeight: CGFloat = 356
+        // 240pt chrome + 118pt empty state or 122pt per gallery row with a 16pt gap.
+        public static let menuEmptyHeight: CGFloat = 358
+        public static let menuSingleRowHeight: CGFloat = 362
+        public static let menuPopulatedHeight: CGFloat = 500
         public static let settingsWidth: CGFloat = 520
-        public static let generalHeight: CGFloat = 436
-        public static let recordingHeight: CGFloat = 504
-        public static let permissionsHeight: CGFloat = 268
+        public static let generalHeight: CGFloat = 380
+        public static let recordingHeight: CGFloat = 496
+        public static let permissionsHeight: CGFloat = 263
+        public static let permissionsRelaunchHeight: CGFloat = 322
+        public static let arrowHeight: CGFloat = 0
+        public static let menuBarGap: CGFloat = 7
+        public static let maxCardHeight: CGFloat = 580
+        public static let shadowPadH: CGFloat = 36
+        public static let shadowPadTop: CGFloat = menuBarGap
+        public static let shadowPadBottom: CGFloat = 46
     }
 
     // MARK: - Motion Springs (DESIGN.md Section 5)
 
     public enum Motion {
-        public static let popoverMorph = Animation.spring(response: 0.26, dampingFraction: 0.90)
-        public static let navPillSlide = Animation.spring(response: 0.24, dampingFraction: 0.88)
+        static let unfoldDuration = 0.23
+        static let tuckDuration = 0.12
+        public static let popoverMorph = Animation.spring(response: 0.28, dampingFraction: 0.88)
+        public static let navPillSlide = Animation.spring(response: 0.22, dampingFraction: 1.0)
         public static let attributeReveal = Animation.spring(response: 0.24, dampingFraction: 1.0, blendDuration: 0)
         public static let cardDetachGlide = Animation.spring(response: 0.36, dampingFraction: 0.86)
+        public static let tabFadeOutDuration: Double = 0.05
+        public static let tabFadeInDuration: Double = 0.11
         public static let contentFadeDuration: Double = 0.18
         public static let reducedFadeDuration: Double = 0.08
     }
@@ -282,5 +295,140 @@ public enum SnapCatStatusBarIcon {
         }
         image.isTemplate = true
         return image
+    }
+}
+
+/// Scoped to the status panel. Capture tools and the permission tracker keep their own surfaces.
+struct PopoverAppearance: Equatable {
+    let dark: Bool
+    let solid: Bool
+    let reduceMotion: Bool
+    let pixel: CGFloat
+
+    func color(_ rgb: UInt32, _ alpha: CGFloat = 1) -> Color {
+        Color(nsColor: SnapCatTokens.hex(rgb, alpha: alpha))
+    }
+
+    var base: Color { color(dark ? 0x303641 : 0xEEF3FA) }
+    var secondary: Color {
+        if solid { return color(dark ? 0xE0E8F5 : 0x27374B) }
+        return color(dark ? 0xC4CEDC : 0x28364A)
+    }
+    var divider: Color {
+        if solid { return color(dark ? 0x8894A7 : 0x596579) }
+        return dark ? .white.opacity(0.212) : color(0x17283F, 0.20)
+    }
+    var camera: Color { color(dark ? 0x69B4FF : 0x1164D7) }
+    var record: Color { color(dark ? 0xFF8080 : 0xDC3034) }
+    var hover: Color {
+        if solid { return color(dark ? 0x465163 : 0xD2DFEF) }
+        return .white.opacity(dark ? 0.085 : 0.54)
+    }
+    var header: Color { solid ? .clear : .white.opacity(dark ? 0.048 : 0.23) }
+    var footer: Color { solid ? .clear : dark ? color(0x0A0F19, 0.12) : .white.opacity(0.15) }
+    var keyInk: Color { dark ? .white : color(0x2D3A4D) }
+    var lip: Color { color(dark ? 0x242A35 : 0xAFBACC) }
+
+    var group: LinearGradient {
+        let fill = dark ? color(0x363E4B) : Color.white
+        return LinearGradient(colors: solid ? [fill, fill] : [
+            .white.opacity(dark ? 0.095 : 0.76), .white.opacity(dark ? 0.06 : 0.50)
+        ], startPoint: .top, endPoint: .bottom)
+    }
+
+    func face(key: Bool) -> LinearGradient {
+        let colors: [Color]
+        if solid {
+            let fill = dark ? color(0x555E70) : Color.white
+            colors = [fill, fill]
+        } else if !dark {
+            colors = [.white, color(0xF5F8FC)]
+        } else if key {
+            colors = [color(0x737E8E, 0.933), color(0x545E70, 0.929)]
+        } else {
+            colors = [color(0x697384, 0.922), color(0x505A6C, 0.902)]
+        }
+        return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+    }
+
+    func rim(shell: Bool = false) -> LinearGradient {
+        let alpha: [UInt8]
+        switch (shell, dark) {
+        case (true, true):   alpha = [0x78,0x76,0x70,0x61,0x4E,0x42,0x3F,0x43,0x46]
+        case (true, false):  alpha = [0xF0,0xEE,0xE7,0xD5,0xBC,0xA8,0xA2,0xAA,0xAE]
+        case (false, true):  alpha = [0x32,0x31,0x2F,0x29,0x20,0x17,0x13,0x12,0x12]
+        case (false, false): alpha = [0xE6,0xE4,0xDF,0xD4,0xC2,0xB1,0xA9,0xAA,0xAC]
+        }
+        let positions: [CGFloat] = [0, 0.06, 0.14, 0.26, 0.42, 0.60, 0.76, 0.91, 1]
+        let stops = zip(positions, alpha).map { position, value in
+            Gradient.Stop(color: solid ? divider : .white.opacity(Double(value) / 255), location: position)
+        }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var popoverAppearance = PopoverAppearance(dark: false, solid: false, reduceMotion: false, pixel: 1)
+}
+
+struct PopoverGroupSurface: View {
+    var radius = SnapCatTokens.Radius.group
+    var active = false
+    var highlighted = false
+    @Environment(\.popoverAppearance) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        shape.fill(palette.group)
+            .overlay { if active { shape.fill(palette.record.opacity(0.08)) } }
+            .overlay { if highlighted { shape.fill(.white.opacity(palette.dark ? 0.05 : 0.22)) } }
+            .overlay { shape.strokeBorder(palette.rim(), lineWidth: palette.pixel) }
+            .overlay { if active { shape.strokeBorder(palette.record.opacity(0.38), lineWidth: 1) } }
+            .shadow(color: palette.dark ? .black.opacity(0.133) : palette.color(0x122343, 0.14), radius: 1, y: 1)
+            .shadow(color: palette.dark ? .black.opacity(0.039) : palette.color(0x1C2942, 0.067), radius: 3.5, y: 3)
+            .allowsHitTesting(false)
+    }
+}
+
+/// A fixed-height key face moves over the lip without changing the button's layout or hit area.
+struct PopoverControlSurface: View {
+    let radius: CGFloat
+    var lip: CGFloat = 1
+    var key = false
+    var active = false
+    @Environment(\.popoverAppearance) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let edge = palette.dark ? Color.white.opacity(0.19) : palette.color(0x23334D, 0.24)
+        ZStack {
+            shape.fill(palette.lip).offset(y: lip)
+            shape.fill(palette.face(key: key))
+                .overlay { if active { shape.fill(SnapCatTokens.accentPrimary.opacity(0.22)) } }
+                .overlay {
+                    if key {
+                        let top = Color.white.opacity(palette.dark ? 0.44 : 1)
+                        shape.strokeBorder(LinearGradient(colors: palette.solid ? [palette.divider, palette.divider] : [top, edge, edge],
+                                                          startPoint: .top, endPoint: .bottom), lineWidth: palette.pixel)
+                    } else {
+                        shape.strokeBorder(palette.rim(), lineWidth: palette.pixel)
+                    }
+                }
+        }
+        .shadow(color: .black.opacity(palette.dark ? 0.17 : 0.09), radius: lip > 1 ? 2 : 1, y: 1)
+        .allowsHitTesting(false)
+    }
+}
+
+struct PopoverButtonStyle: ButtonStyle {
+    @Environment(\.popoverAppearance) private var palette
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && !palette.reduceMotion
+        configuration.label
+            .background(PopoverControlSurface(radius: SnapCatTokens.Radius.button, lip: pressed ? 0 : 1))
+            .offset(y: pressed ? 1 : 0)
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }

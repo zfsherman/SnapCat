@@ -44,6 +44,7 @@ public protocol SnapCatAppActions: AnyObject {
     func stopRecording()
 
     // Recent Capture Actions
+    func pruneMissingRecentCaptures()
     func copyRecentCapture(_ item: RecentCaptureItem)
     func revealInFinder(_ url: URL)
     func openOutputDirectory()
@@ -82,6 +83,7 @@ public protocol ScreenshotFlowControlling: AnyObject {
 
 public enum ScreenshotFlowOutcome: Sendable {
     case copiedToClipboard
+    case copiedAndSaved(URL, PixelSize, Int64)
     case savedToFile(URL, PixelSize, Int64)
     case cancelled
     case failed(String)

@@ -6,12 +6,13 @@ import SwiftUI
 /// Reports the exact global AppKit screen rect of the Screen Recording row
 /// so PermissionTrackingPanelController can launch Card Detach & Morph-Glide seamlessly.
 public struct PermissionsPaneView: View {
+    @Environment(\.popoverAppearance) private var palette
     public let permissions: PermissionSnapshot
     public let isScreenRowDetached: Bool
     public let onRequestPermission: (PermissionKind, CGRect?) -> Void
     public let onRelaunchAndContinue: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduceMotion: Bool { palette.reduceMotion }
     @State private var screenRowScreenRect: CGRect?
 
     public init(
@@ -30,7 +31,7 @@ public struct PermissionsPaneView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("截图与录屏需开启屏幕录制权限，录人声时开启麦克风权限。")
                 .font(.system(size: 13))
-                .foregroundStyle(SnapCatTokens.secondaryInk)
+                .foregroundStyle(palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -43,29 +44,23 @@ public struct PermissionsPaneView: View {
                         }
                     )
 
-                Divider()
-                    .overlay(SnapCatTokens.hairline)
-                    .padding(.leading, 16)
-                    .padding(.trailing, 16)
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(height: palette.pixel)
+                    .frame(height: 1, alignment: .top)
+                    .padding(.horizontal, 16)
 
                 // Row 2: Microphone (Optional — never shows warning triangle or relaunch branch)
                 microphoneRow
             }
-            .background(
-                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                    .fill(SnapCatTokens.groupSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                    .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-            )
+            .background(PopoverGroupSurface())
 
             // Relaunch recovery banner appears ONLY when screenRecording == .needsRelaunch
             if permissions.screenRecording == .needsRelaunch && !isScreenRowDetached {
                 HStack(spacing: 12) {
                     Text("若已在系统设置中开启，请重启 SnapCat 后再试。")
                         .font(.system(size: 12))
-                        .foregroundStyle(SnapCatTokens.secondaryInk)
+                        .foregroundStyle(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: 8)
@@ -76,27 +71,12 @@ public struct PermissionsPaneView: View {
                             .foregroundStyle(SnapCatTokens.primaryInk)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                    .fill(SnapCatTokens.keycapTop)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                    .strokeBorder(SnapCatTokens.controlBorder, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PopoverButtonStyle())
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(SnapCatTokens.surfaceWell)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-                )
+                .background(PopoverGroupSurface(radius: 10))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -108,12 +88,12 @@ public struct PermissionsPaneView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        SnapCatTokens.controlBorder,
+                        palette.divider,
                         style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                     )
                 Text("请在系统设置中完成")
                     .font(.system(size: 12))
-                    .foregroundStyle(SnapCatTokens.tertiaryInk)
+                    .foregroundStyle(palette.secondary)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -124,7 +104,7 @@ public struct PermissionsPaneView: View {
             HStack(spacing: 14) {
                 Image(systemName: "display")
                     .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(SnapCatTokens.secondaryInk)
+                    .foregroundStyle(palette.secondary)
                     .frame(width: 24, height: 24)
                     .accessibilityHidden(true)
 
@@ -162,14 +142,14 @@ public struct PermissionsPaneView: View {
                 if reduceMotion {
                     Image(systemName: "clock")
                         .font(.system(size: 13))
-                        .foregroundStyle(SnapCatTokens.secondaryInk)
+                        .foregroundStyle(palette.secondary)
                 } else {
                     IndeterminateSmallSpinner()
                         .frame(width: 14, height: 14)
                 }
                 Text("等待授权…")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(SnapCatTokens.secondaryInk)
+                    .foregroundStyle(palette.secondary)
             }
             .accessibilityElement(children: .combine)
 
@@ -228,16 +208,8 @@ public struct PermissionsPaneView: View {
                     .frame(minWidth: 70)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                            .fill(SnapCatTokens.keycapTop)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                            .strokeBorder(SnapCatTokens.controlBorder, lineWidth: 1)
-                    )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PopoverButtonStyle())
             .accessibilityLabel("再次打开屏幕与系统音频录制设置")
 
         case .granted:
@@ -249,7 +221,7 @@ public struct PermissionsPaneView: View {
         HStack(spacing: 14) {
             Image(systemName: "mic")
                 .font(.system(size: 20, weight: .regular))
-                .foregroundStyle(SnapCatTokens.secondaryInk)
+                .foregroundStyle(palette.secondary)
                 .frame(width: 24, height: 24)
                 .accessibilityHidden(true)
 
@@ -276,21 +248,21 @@ public struct PermissionsPaneView: View {
                     if reduceMotion {
                         Image(systemName: "clock")
                             .font(.system(size: 13))
-                            .foregroundStyle(SnapCatTokens.secondaryInk)
+                            .foregroundStyle(palette.secondary)
                     } else {
                         IndeterminateSmallSpinner()
                             .frame(width: 14, height: 14)
                     }
                     Text("等待授权…")
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(SnapCatTokens.secondaryInk)
+                        .foregroundStyle(palette.secondary)
                 }
                 .accessibilityElement(children: .combine)
 
             case .notGranted, .needsRelaunch:
                 Text("未开启")
                     .font(.system(size: 12.5))
-                    .foregroundStyle(SnapCatTokens.tertiaryInk)
+                    .foregroundStyle(palette.secondary)
             }
 
             if permissions.microphone != .granted {
@@ -303,16 +275,8 @@ public struct PermissionsPaneView: View {
                         .frame(minWidth: 70)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                .fill(SnapCatTokens.keycapTop)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.button, style: .continuous)
-                                .strokeBorder(SnapCatTokens.controlBorder, lineWidth: 1)
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PopoverButtonStyle())
                 .accessibilityLabel("去授权麦克风")
             }
         }

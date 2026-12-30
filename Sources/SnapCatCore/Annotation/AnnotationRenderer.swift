@@ -90,10 +90,6 @@ public struct AnnotationRenderer: Sendable {
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
 
-        let ciContext = items.contains(where: { $0.tool == .mosaic || $0.tool == .blur })
-            ? CIContext(options: [.workingColorSpace: colorSpace, .outputColorSpace: colorSpace])
-            : nil
-
         let cropOrigin = alignedCrop.origin
         let outputSize = CGSize(width: outWidth, height: outHeight)
 
@@ -112,35 +108,15 @@ public struct AnnotationRenderer: Sendable {
                     item,
                     in: context,
                     scaleFactor: scaleFactor,
-                    cropOrigin: cropOrigin,
-                    outputSize: outputSize
+                    cropOrigin: cropOrigin
                 )
-            case .mosaic:
-                guard let ciContext else {
-                    throw ScreenshotError.renderFailed
+            case .mosaic, .blur:
+                // Release each full-size filtered snapshot before replaying the next stroke.
+                try autoreleasepool {
+                    try drawRedaction(
+                        item, in: context, scaleFactor: scaleFactor, cropOrigin: cropOrigin, outputSize: outputSize
+                    )
                 }
-                try drawRedaction(
-                    item,
-                    kind: .mosaic,
-                    in: context,
-                    ciContext: ciContext,
-                    scaleFactor: scaleFactor,
-                    cropOrigin: cropOrigin,
-                    outputSize: outputSize
-                )
-            case .blur:
-                guard let ciContext else {
-                    throw ScreenshotError.renderFailed
-                }
-                try drawRedaction(
-                    item,
-                    kind: .blur,
-                    in: context,
-                    ciContext: ciContext,
-                    scaleFactor: scaleFactor,
-                    cropOrigin: cropOrigin,
-                    outputSize: outputSize
-                )
             case .stepNumber:
                 drawStepNumber(item, in: context, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
             }
@@ -255,56 +231,12 @@ public struct AnnotationRenderer: Sendable {
         scaleFactor: CGFloat,
         cropOrigin: CGPoint
     ) {
-        let start = cropPoint(item.startPoint, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
-        let end = cropPoint(item.endPoint, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let length = hypot(dx, dy)
-        guard length >= 1 else { return }
-
-        let ux = dx / length
-        let uy = dy / length
-        let nx = -uy
-        let ny = ux
-
-        let strokeW = item.sizePreset.strokeWidth * scaleFactor
-        let headLength = min(length * 0.55, max(strokeW * 5.0, 14 * scaleFactor))
-        let headHalfWidth = headLength * 0.42
-        let neckOffset = headLength * 0.78
-        let neckHalfWidth = min(headHalfWidth * 0.55, max(strokeW * 1.15, 2.5 * scaleFactor))
-        let tailHalfWidth = max(strokeW * 0.35, 0.8 * scaleFactor)
-
-        let neckCenter = CGPoint(x: end.x - ux * neckOffset, y: end.y - uy * neckOffset)
-        let wingBaseCenter = CGPoint(x: end.x - ux * headLength, y: end.y - uy * headLength)
-
-        let tailLeft = CGPoint(x: start.x + nx * tailHalfWidth, y: start.y + ny * tailHalfWidth)
-        let tailRight = CGPoint(x: start.x - nx * tailHalfWidth, y: start.y - ny * tailHalfWidth)
-        let neckLeft = CGPoint(x: neckCenter.x + nx * neckHalfWidth, y: neckCenter.y + ny * neckHalfWidth)
-        let neckRight = CGPoint(x: neckCenter.x - nx * neckHalfWidth, y: neckCenter.y - ny * neckHalfWidth)
-        let wingLeft = CGPoint(x: wingBaseCenter.x + nx * headHalfWidth, y: wingBaseCenter.y + ny * headHalfWidth)
-        let wingRight = CGPoint(x: wingBaseCenter.x - nx * headHalfWidth, y: wingBaseCenter.y - ny * headHalfWidth)
-
-        let tailAngle = atan2(ny, nx)
-        let path = CGMutablePath()
-        path.move(to: tailLeft)
-        path.addLine(to: neckLeft)
-        path.addLine(to: wingLeft)
-        path.addLine(to: end)
-        path.addLine(to: wingRight)
-        path.addLine(to: neckRight)
-        path.addLine(to: tailRight)
-        path.addArc(
-            center: start,
-            radius: tailHalfWidth,
-            startAngle: tailAngle + .pi,
-            endAngle: tailAngle,
-            clockwise: true
-        )
-        path.closeSubpath()
-
+        guard let outline = ArrowOutline(item) else { return }
         context.saveGState()
+        context.translateBy(x: -cropOrigin.x, y: -cropOrigin.y)
+        context.scaleBy(x: scaleFactor, y: scaleFactor)
         context.setFillColor(item.color.cgColor)
-        context.addPath(path)
+        context.addPath(outline.path)
         context.fillPath()
         context.restoreGState()
     }
@@ -369,134 +301,128 @@ public struct AnnotationRenderer: Sendable {
         return path
     }
 
+    /// Keep the editor and export in the same point-based TextKit layout, including fallback fonts.
+    public static func textAttributes(for item: AnnotationItem) -> [NSAttributedString.Key: Any] {
+        let size = item.effectiveFontSize
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.lineSpacing = size * 0.14
+        return [
+            .font: NSFont.systemFont(ofSize: size, weight: .semibold),
+            .foregroundColor: NSColor(cgColor: item.color.cgColor) ?? .black,
+            .paragraphStyle: paragraph
+        ]
+    }
+
+    /// Keep the storage alive until the last layout/draw operation. NSLayoutManager's
+    /// reference back to its storage is non-owning.
+    static func withTextLayout<T>(
+        for item: AnnotationItem, _ body: (NSLayoutManager, NSRange) -> T
+    ) -> T {
+        let width = AnnotationGeometry.textWrapWidth(item)
+        let storage = NSTextStorage(string: item.text, attributes: Self.textAttributes(for: item))
+        let layout = NSLayoutManager()
+        layout.backgroundLayoutEnabled = false
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        let glyphs = layout.glyphRange(for: container)
+
+        return withExtendedLifetime(storage) { body(layout, glyphs) }
+    }
+
+    static func textBounds(for item: AnnotationItem) -> CGRect {
+        withTextLayout(for: item) { layout, glyphs in
+            var bounds = CGRect.null
+            layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+                bounds = bounds.union(used)
+            }
+            guard !bounds.isNull else { return CGRect(origin: item.startPoint, size: .zero) }
+            return bounds.offsetBy(dx: item.startPoint.x, dy: item.startPoint.y)
+        }
+    }
+
     private func drawText(
         _ item: AnnotationItem,
         in context: CGContext,
         scaleFactor: CGFloat,
-        cropOrigin: CGPoint,
-        outputSize: CGSize
+        cropOrigin: CGPoint
     ) {
         guard !item.text.isEmpty else { return }
-
         let origin = cropPoint(item.startPoint, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
-        let fontSize = item.sizePreset.fontSize * scaleFactor
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold) as CTFont
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineBreakMode = .byWordWrapping
-        paragraphStyle.lineSpacing = fontSize * 0.14
-
-        let attributes: [NSAttributedString.Key: Any] = [
-            NSAttributedString.Key(kCTFontAttributeName as String): font,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): item.color.cgColor,
-            .paragraphStyle: paragraphStyle
-        ]
-        let attributed = NSAttributedString(string: item.text, attributes: attributes)
-        let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
-
-        let explicitWidth = item.boundingRect.width * scaleFactor
-        let maxAvailableWidth = max(fontSize * 2, outputSize.width - origin.x)
-        let maxWidth = explicitWidth >= fontSize ? min(explicitWidth, max(explicitWidth, maxAvailableWidth)) : maxAvailableWidth
-        let constraints = CGSize(width: maxWidth, height: max(fontSize * 2, outputSize.height * 4))
-        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-            framesetter,
-            CFRange(location: 0, length: attributed.length),
-            nil,
-            constraints,
-            nil
-        )
-        let boxWidth = max(suggested.width + 2, maxWidth)
-        let boxHeight = max(suggested.height + fontSize * 0.35, fontSize * 1.4)
-
-        let framePath = CGPath(
-            rect: CGRect(x: 0, y: -boxHeight, width: boxWidth, height: boxHeight),
-            transform: nil
-        )
-        let frame = CTFramesetterCreateFrame(
-            framesetter,
-            CFRange(location: 0, length: attributed.length),
-            framePath,
-            nil
-        )
-
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y)
-        // Restore upright Y-up space for CoreText while keeping top-left anchored at `origin`.
-        context.scaleBy(x: 1, y: -1)
-        context.textMatrix = .identity
-        CTFrameDraw(frame, context)
+        context.scaleBy(x: scaleFactor, y: scaleFactor)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        Self.withTextLayout(for: item) { layout, glyphs in
+            layout.drawGlyphs(forGlyphRange: glyphs, at: .zero)
+        }
+        NSGraphicsContext.restoreGraphicsState()
         context.restoreGState()
+    }
+
+    private static let filters: CIContext = {
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        return CIContext(options: [.workingColorSpace: space, .outputColorSpace: space])
+    }()
+
+    /// Build both masks in output pixels so Retina curve subdivision is identical.
+    public func redactionMask(
+        _ item: AnnotationItem, scaleFactor: CGFloat, cropOrigin: CGPoint
+    ) -> CGPath {
+        guard let first = item.points.first else {
+            let rect = cropRect(item.boundingRect, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
+            return CGPath(rect: rect.integral, transform: nil)
+        }
+        let diameter = item.sizePreset.redactionBrushDiameter * scaleFactor
+        if item.points.count == 1 {
+            let center = cropPoint(first, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
+            let box = CGRect(origin: center, size: .zero).insetBy(dx: -diameter / 2, dy: -diameter / 2)
+            return CGPath(ellipseIn: box, transform: nil)
+        }
+        let points = item.points.map { cropPoint($0, scaleFactor: scaleFactor, cropOrigin: cropOrigin) }
+        return smoothPath(through: points).copy(
+            strokingWithWidth: diameter, lineCap: .round, lineJoin: .round, miterLimit: 4
+        )
+    }
+
+    /// Keep the same filter extent for drafts and export: changing the Core Image tile
+    /// can shift rounding even for identical source pixels and grid coordinates.
+    public func redactionPreview(_ item: AnnotationItem, snapshot: CGImage, scaleFactor: CGFloat) throws -> CGImage {
+        let extent = CGRect(x: 0, y: 0, width: snapshot.width, height: snapshot.height)
+        let kind: RedactionKind
+        let parameter: CGFloat
+        switch item.tool {
+        case .mosaic:
+            kind = .mosaic
+            parameter = max(2, item.sizePreset.mosaicCellSize * scaleFactor)
+        case .blur:
+            kind = .blur
+            parameter = max(1, item.sizePreset.blurRadius * scaleFactor)
+        default: throw ScreenshotError.renderFailed
+        }
+        guard let image = redactionProvider(snapshot, kind, parameter, extent, Self.filters) else {
+            throw ScreenshotError.renderFailed
+        }
+        return image
     }
 
     private func drawRedaction(
         _ item: AnnotationItem,
-        kind: RedactionKind,
         in context: CGContext,
-        ciContext: CIContext,
         scaleFactor: CGFloat,
         cropOrigin: CGPoint,
         outputSize: CGSize
     ) throws {
-        let canvasBounds = CGRect(origin: .zero, size: outputSize)
-        let isFreehand = item.points.count >= 2
-        let strokeWidth = max(item.sizePreset.strokeWidth * 6, item.sizePreset.mosaicCellSize * 2.5) * scaleFactor
-
-        let maskPath: CGPath
-        let maskTopLeftBounds: CGRect
-
-        if isFreehand {
-            let pts = item.points.map { cropPoint($0, scaleFactor: scaleFactor, cropOrigin: cropOrigin) }
-            let stroked = smoothPath(through: pts).copy(
-                strokingWithWidth: strokeWidth,
-                lineCap: .round,
-                lineJoin: .round,
-                miterLimit: 4
-            )
-            maskPath = stroked
-            maskTopLeftBounds = stroked.boundingBoxOfPath.intersection(canvasBounds)
-        } else {
-            let rect = cropRect(item.boundingRect, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
-            let aligned = CGRect(
-                x: rect.minX.rounded(.down),
-                y: rect.minY.rounded(.down),
-                width: (rect.maxX.rounded(.up) - rect.minX.rounded(.down)),
-                height: (rect.maxY.rounded(.up) - rect.minY.rounded(.down))
-            ).intersection(canvasBounds)
-            maskPath = CGPath(rect: aligned, transform: nil)
-            maskTopLeftBounds = aligned
-        }
-
-        // Skip only when the redaction lies completely outside the crop or has zero effective area.
-        guard !maskTopLeftBounds.isNull, maskTopLeftBounds.width >= 1, maskTopLeftBounds.height >= 1 else {
-            return
-        }
-
-        let ciMaskExtent = CGRect(
-            x: maskTopLeftBounds.minX.rounded(.down),
-            y: (outputSize.height - maskTopLeftBounds.maxY).rounded(.down),
-            width: maskTopLeftBounds.maxX.rounded(.up) - maskTopLeftBounds.minX.rounded(.down),
-            height: maskTopLeftBounds.maxY.rounded(.up) - maskTopLeftBounds.minY.rounded(.down)
-        ).intersection(CGRect(origin: .zero, size: outputSize))
-
-        guard !ciMaskExtent.isNull, !ciMaskExtent.isEmpty else {
-            return
-        }
+        let maskPath = redactionMask(item, scaleFactor: scaleFactor, cropOrigin: cropOrigin)
+        let canvas = CGRect(origin: .zero, size: outputSize)
+        guard !maskPath.boundingBoxOfPath.intersection(canvas).isEmpty else { return }
 
         // Fail closed: never export an unredacted image if snapshotting or filtering fails.
-        guard let snapshotCG = context.makeImage() else {
-            throw ScreenshotError.renderFailed
-        }
-
-        let parameter: CGFloat = switch kind {
-        case .mosaic:
-            max(2, item.sizePreset.mosaicCellSize * scaleFactor)
-        case .blur:
-            max(1, item.sizePreset.blurRadius * scaleFactor)
-        }
-
-        guard let redactedCG = redactionProvider(snapshotCG, kind, parameter, ciMaskExtent, ciContext) else {
-            throw ScreenshotError.renderFailed
-        }
+        guard let snapshot = context.makeImage() else { throw ScreenshotError.renderFailed }
+        let redactedCG = try redactionPreview(item, snapshot: snapshot, scaleFactor: scaleFactor)
 
         context.saveGState()
         context.addPath(maskPath)
@@ -505,7 +431,7 @@ public struct AnnotationRenderer: Sendable {
         context.translateBy(x: 0, y: outputSize.height)
         context.scaleBy(x: 1, y: -1)
         context.interpolationQuality = .none
-        context.draw(redactedCG, in: ciMaskExtent)
+        context.draw(redactedCG, in: canvas)
         context.restoreGState()
     }
 
@@ -523,7 +449,7 @@ public struct AnnotationRenderer: Sendable {
             guard let filter = CIFilter(name: "CIPixellate") else { return nil }
             filter.setValue(ciInput.clampedToExtent(), forKey: kCIInputImageKey)
             filter.setValue(parameter, forKey: kCIInputScaleKey)
-            filter.setValue(CIVector(x: extent.midX, y: extent.midY), forKey: kCIInputCenterKey)
+            filter.setValue(CIVector(x: 0, y: 0), forKey: kCIInputCenterKey)
             filteredImage = filter.outputImage?.cropped(to: extent)
         case .blur:
             guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }

@@ -11,6 +11,10 @@ public struct LiveRecordingPreviewView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    @Environment(\.popoverAppearance) private var palette
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    private var reduceMotion: Bool { systemReduceMotion || palette.reduceMotion }
+
     public init(settings: AppSettings, selectedMicrophoneName: String? = nil) {
         self.settings = settings
         self.selectedMicrophoneName = selectedMicrophoneName
@@ -46,13 +50,17 @@ public struct LiveRecordingPreviewView: View {
             // Slightly shifted right when countdown ring is active
             if settings.showCursorInRecording {
                 NativeArrowCursorImage()
+                    #if SWIFT_PACKAGE && DEBUG
+                    .modifier(MotionSample(name: "cursor", x: settings.countdownEnabled ? 32 : -4))
+                    #endif
                     .offset(
                         x: settings.countdownEnabled ? 32 : -4,
                         y: 16
                     )
+                    .transition(.opacity)
             }
 
-            // Static translucent countdown circle "3" when 3s countdown is enabled
+            // Countdown ring
             if settings.countdownEnabled {
                 ZStack {
                     Circle()
@@ -66,29 +74,36 @@ public struct LiveRecordingPreviewView: View {
                         .monospacedDigit()
                         .foregroundStyle(Color.white)
                 }
+                .transition(reduceMotion ? .identity : .scale(scale: 0.88).combined(with: .opacity))
                 .accessibilityLabel("录制前倒计时 3 秒预览")
             }
 
             // Top-left spec badge
             VStack {
                 HStack {
-                    Text(specText)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(SnapCatTokens.primaryInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(SnapCatTokens.hudSurface)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(SnapCatTokens.hairline, lineWidth: 0.8)
-                        )
-                        .shadow(color: Color.black.opacity(0.10), radius: 4, x: 0, y: 2)
-                        .help(specAccessibilityValue)
-                        .accessibilityLabel(specAccessibilityValue)
+                    HStack(spacing: 0) {
+                        Text("H.264 · ")
+                        Text(settings.recordingFPS.displayLabel)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                        Text(" · \(audioSummary)")
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(SnapCatTokens.primaryInk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(SnapCatTokens.hudSurface)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(SnapCatTokens.hairline, lineWidth: 0.8)
+                    )
+                    .shadow(color: Color.black.opacity(0.10), radius: 4, x: 0, y: 2)
+                    .help(specAccessibilityValue)
+                    .accessibilityLabel(specAccessibilityValue)
 
                     Spacer(minLength: 0)
                 }
@@ -106,8 +121,10 @@ public struct LiveRecordingPreviewView: View {
                     }
                 }
                 .padding(10)
+                .transition(reduceMotion ? .identity : .offset(y: 4).combined(with: .opacity))
             }
         }
+        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 1), value: settings)
         .frame(width: 488, height: 126)
         .background { stageBackdrop.clipped() }
         .clipShape(RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous))
@@ -261,13 +278,16 @@ public struct LiveRecordingPreviewView: View {
             HStack(spacing: 4) {
                 if settings.defaultCaptureSystemAudio {
                     AudioMeterMiniBars(color: SnapCatTokens.viewfinderBlue, heights: [5, 10, 7, 4])
+                        .transition(.opacity)
                 }
                 if settings.defaultCaptureMicrophone {
                     AudioMeterMiniBars(color: SnapCatTokens.microphoneMeter, heights: [4, 8, 11, 6])
+                        .transition(.opacity)
                 }
                 if !settings.defaultCaptureSystemAudio && !settings.defaultCaptureMicrophone {
                     // Neutral zero baseline when both audio tracks are off
                     AudioMeterMiniBars(color: SnapCatTokens.tertiaryInk.opacity(0.55), heights: [1.5, 1.5, 1.5, 1.5])
+                        .transition(.opacity)
                 }
             }
 

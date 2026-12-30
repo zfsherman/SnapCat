@@ -4,7 +4,7 @@ import SnapCatCore
 import SwiftUI
 
 /// Owns the macOS `NSStatusItem` and the single morphing borderless popover panel
-/// (`368×adaptive ⇄ 520×tabAdaptive`) with a dynamic top arrow anchored to the status item.
+/// (`368×adaptive ⇄ 520×tabAdaptive`) anchored 7 pt below the status item.
 @MainActor
 public final class StatusBarController: NSObject {
     private final class PopoverPanel: NSPanel {
@@ -12,8 +12,27 @@ public final class StatusBarController: NSObject {
         override var canBecomeMain: Bool { false }
     }
 
+    private final class MonitorHandles: @unchecked Sendable {
+        var globalClickMonitor: Any?
+        var localClickMonitor: Any?
+        var localKeyMonitor: Any?
+        var resignKeyObserver: NSObjectProtocol?
+        var screenObserver: NSObjectProtocol?
+        var statusWindowObservers: [NSObjectProtocol] = []
+
+        func removeAll() {
+            if let g = globalClickMonitor { NSEvent.removeMonitor(g); globalClickMonitor = nil }
+            if let click = localClickMonitor { NSEvent.removeMonitor(click); localClickMonitor = nil }
+            if let obs = screenObserver { NotificationCenter.default.removeObserver(obs); screenObserver = nil }
+            for observer in statusWindowObservers { NotificationCenter.default.removeObserver(observer) }
+            statusWindowObservers.removeAll()
+            if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
+            if let obs = resignKeyObserver { NotificationCenter.default.removeObserver(obs); resignKeyObserver = nil }
+        }
+    }
+
     public var isPopoverVisible: Bool {
-        panel?.isVisible == true
+        panel?.isVisible == true && !isClosing
     }
 
     public var isPermissionsTabVisible: Bool {
@@ -21,27 +40,21 @@ public final class StatusBarController: NSObject {
     }
 
     public var popoverScreenFrame: CGRect? {
-        panel?.isVisible == true ? panel?.frame : nil
+        guard let panel, let canvasView, isPopoverVisible else { return nil }
+        return panel.convertToScreen(canvasView.convert(canvasView.card.rect, to: nil))
     }
 
+    weak var permissionTracker: PermissionTrackingPanelController?
     private let actions: any SnapCatAppActions
     private let statusItem: NSStatusItem
     private let state: MenuBarPopoverState
+    private let monitors = MonitorHandles()
     private var panel: PopoverPanel?
-    private var arrowView: ArrowPopoverBackgroundView?
-    private var hostingView: NSHostingView<MenuBarPopoverView>?
-
-    private var globalClickMonitor: Any?
-    private var localKeyMonitor: Any?
-    private var resignKeyObserver: NSObjectProtocol?
-    private var morphTimer: Timer?
-    private var currentVelocity = CGSize.zero
-    private var animatedSize = CGSize(width: SnapCatTokens.PopoverSize.menuWidth, height: SnapCatTokens.PopoverSize.menuEmptyHeight)
-    private var targetSize = CGSize(width: SnapCatTokens.PopoverSize.menuWidth, height: SnapCatTokens.PopoverSize.menuEmptyHeight)
-    private var morphStartTime: CFTimeInterval = 0
-    private var presentationGeneration: UInt64 = 0
-    private let arrowHeight: CGFloat = 8
-    private let maxMorphDuration: CFTimeInterval = 0.65
+    private var canvasView: PopoverCanvasView?
+    private var pointerLocation = CGPoint.zero
+    private let presentation = PopoverPresentation()
+    private var isClosing: Bool { presentation.isClosing }
+    private var isPruningBeforeShow = false
 
     public init(actions: any SnapCatAppActions) {
         self.actions = actions
@@ -60,10 +73,24 @@ public final class StatusBarController: NSObject {
         updateRecordingSnapshot(actions.recordingSnapshot)
     }
 
+    deinit {
+        let handles = monitors
+        if Thread.isMainThread {
+            handles.removeAll()
+        } else {
+            DispatchQueue.main.async {
+                handles.removeAll()
+            }
+        }
+    }
+
     // MARK: - Public API
 
     public func showPopover(expandedTo tab: WorkbenchTab? = nil) {
-        presentationGeneration &+= 1
+        // Coalesce the synchronous prune callback into the pre-presentation refresh.
+        isPruningBeforeShow = true
+        actions.pruneMissingRecentCaptures()
+        isPruningBeforeShow = false
         refreshContent()
 
         let previous = state.expandedTab
@@ -82,69 +109,27 @@ public final class StatusBarController: NSObject {
             state.expandedTab = nil
         }
 
+        permissionTracker?.setPopoverVisible(true)
         let popoverPanel = ensurePanel()
-        let desired = state.targetPopoverSize
-        targetSize = desired
-
-        let wasVisible = popoverPanel.isVisible
-        if wasVisible {
-            popoverPanel.alphaValue = 1
-            animateMorph(to: desired)
-            popoverPanel.makeKeyAndOrderFront(nil)
-            installMonitors()
-            return
+        if !popoverPanel.isVisible { configureCanvas(for: popoverPanel) }
+        guard let canvasView else { return }
+        presentation.show(panel: popoverPanel, canvas: canvasView) { [weak self] in
+            self?.updateMousePassthrough()
         }
-
-        // First open: snap cleanly to desired size under the status item arrow, fade in 120ms
-        currentVelocity = .zero
-        animatedSize = desired
-        let frame = computeAnchoredFrame(contentSize: desired)
-        popoverPanel.setFrame(frame.panelRect, display: true)
-        arrowView?.arrowCenterX = frame.arrowCenterX
-
-        popoverPanel.alphaValue = 0
         popoverPanel.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
-
-        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? SnapCatTokens.Motion.reducedFadeDuration
-            : 0.12
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            popoverPanel.animator().alphaValue = 1
-        }
-
+        pointerLocation = NSEvent.mouseLocation
+        updateMousePassthrough()
         installMonitors()
     }
 
     public func closePopover() {
-        presentationGeneration &+= 1
-        let closingGeneration = presentationGeneration
         cancelHotkeyRecording()
-        stopMorphTimer()
         removeMonitors()
-
-        guard let popoverPanel = panel, popoverPanel.isVisible else { return }
-
-        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? SnapCatTokens.Motion.reducedFadeDuration
-            : 0.09
-
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            popoverPanel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
-                guard let self, self.presentationGeneration == closingGeneration else {
-                    return
-                }
-                popoverPanel.orderOut(nil)
-                popoverPanel.alphaValue = 1
-            }
-        })
+        guard let panel, panel.isVisible, !isClosing, let canvasView else { return }
+        presentation.close(panel: panel, canvas: canvasView) { [weak self] in
+            self?.permissionTracker?.setPopoverVisible(false)
+        }
     }
 
     private func cancelHotkeyRecording() {
@@ -159,6 +144,9 @@ public final class StatusBarController: NSObject {
     public func togglePopover() {
         if isPopoverVisible {
             closePopover()
+        } else if permissionTracker?.isPresented == true {
+            // Opening the menu root would cancel the pending capture and relaunch handoff.
+            actions.openPreferences(tab: .permissions)
         } else {
             showPopover(expandedTo: nil)
         }
@@ -169,6 +157,7 @@ public final class StatusBarController: NSObject {
     }
 
     public func refreshContent() {
+        guard !isPruningBeforeShow else { return }
         state.settings = actions.settings
         state.recentCaptures = actions.recentCaptures
         state.permissions = actions.permissions
@@ -176,13 +165,6 @@ public final class StatusBarController: NSObject {
         state.availableMicrophones = actions.availableMicrophones
 
         updateStatusButtonAppearance(for: actions.recordingSnapshot)
-
-        if isPopoverVisible {
-            let desired = state.targetPopoverSize
-            if abs(desired.width - targetSize.width) > 0.5 || abs(desired.height - targetSize.height) > 0.5 {
-                animateMorph(to: desired)
-            }
-        }
     }
 
     public func updateRecordingSnapshot(_ snapshot: RecordingSessionSnapshot) {
@@ -211,6 +193,7 @@ public final class StatusBarController: NSObject {
     private func updateStatusButtonAppearance(for snapshot: RecordingSessionSnapshot) {
         guard let button = statusItem.button else { return }
 
+        let previousPosition = button.imagePosition
         switch snapshot.state {
         case .recording, .paused, .finalizing:
             let dotColor: NSColor = (snapshot.state == .paused)
@@ -238,6 +221,14 @@ public final class StatusBarController: NSObject {
             button.toolTip = "SnapCat"
             button.setAccessibilityLabel("SnapCat 菜单栏")
         }
+
+        guard isPopoverVisible else { return }
+        if previousPosition != button.imagePosition {
+            // The variable-length item may be repositioned after the title change.
+            DispatchQueue.main.async { [weak self] in self?.refreshCanvasLayoutIfNeeded() }
+        } else {
+            refreshCanvasLayoutIfNeeded()
+        }
     }
 
     private static func makeStatusDotImage(color: NSColor) -> NSImage {
@@ -258,9 +249,8 @@ public final class StatusBarController: NSObject {
             return existing
         }
 
-        let initialSize = state.targetPopoverSize
         let newPanel = PopoverPanel(
-            contentRect: NSRect(x: 0, y: 0, width: initialSize.width, height: initialSize.height + arrowHeight),
+            contentRect: .zero,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -268,198 +258,116 @@ public final class StatusBarController: NSObject {
         newPanel.level = .popUpMenu
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
-        newPanel.hasShadow = true
+        newPanel.hasShadow = false
+        newPanel.acceptsMouseMovedEvents = true
         newPanel.hidesOnDeactivate = false
         newPanel.collectionBehavior = [.transient, .moveToActiveSpace, .ignoresCycle]
 
-        let bg = ArrowPopoverBackgroundView(
-            frame: NSRect(x: 0, y: 0, width: initialSize.width, height: initialSize.height + arrowHeight),
-            arrowHeight: arrowHeight,
-            cornerRadius: SnapCatTokens.Radius.popover
-        )
-
-        let rootView = MenuBarPopoverView(
-            state: state,
-            actions: actions,
-            onTargetSizeChanged: { [weak self] newSize in
-                guard let self, self.isPopoverVisible else { return }
-                self.animateMorph(to: newSize)
-            },
-            onRequestCollapse: { [weak self] in
-                guard let self else { return }
-                let wasPermissions = (self.state.expandedTab == .permissions)
-                self.cancelHotkeyRecording()
-                self.state.expandedTab = nil
-                if wasPermissions {
-                    self.state.isScreenRowDetached = false
-                    self.actions.cancelPendingPermissionFlow()
-                }
-                self.animateMorph(to: self.state.targetPopoverSize)
-            },
-            onRequestSwitchTab: { [weak self] newTab in
-                guard let self else { return }
-                let previous = self.state.expandedTab ?? .general
-                self.cancelHotkeyRecording()
-                if previous == .permissions && newTab != .permissions {
-                    self.state.isScreenRowDetached = false
-                    self.actions.cancelPendingPermissionFlow()
-                }
-                self.state.previousTab = previous
-                self.state.expandedTab = newTab
-                self.state.measuredSettingsContentHeight = 0
-                if newTab == .permissions {
-                    self.actions.refreshPermissionsNow()
-                }
-                self.animateMorph(to: self.state.targetPopoverSize)
-            },
-            onRequestOpenSettings: { [weak self] tab in
-                guard let self else { return }
-                self.cancelHotkeyRecording()
-                self.state.previousTab = self.state.expandedTab ?? .general
-                self.state.expandedTab = tab
-                self.state.measuredSettingsContentHeight = 0
-                if tab == .permissions {
-                    self.actions.refreshPermissionsNow()
-                }
-                self.animateMorph(to: self.state.targetPopoverSize)
-            }
-        )
-
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        bg.addSubview(hosting)
-
-        NSLayoutConstraint.activate([
-            hosting.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
-            hosting.topAnchor.constraint(equalTo: bg.topAnchor, constant: arrowHeight),
-            hosting.bottomAnchor.constraint(equalTo: bg.bottomAnchor)
-        ])
-
-        newPanel.contentView = bg
-        self.panel = newPanel
-        self.arrowView = bg
-        self.hostingView = hosting
+        panel = newPanel
         return newPanel
     }
 
-    private func computeAnchoredFrame(contentSize: CGSize) -> (panelRect: CGRect, arrowCenterX: CGFloat) {
-        let totalHeight = contentSize.height + arrowHeight
-        guard let button = statusItem.button, let btnWindow = button.window else {
-            let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-            let x = screen.midX - contentSize.width / 2
-            let y = screen.maxY - totalHeight - 8
-            return (CGRect(x: round(x), y: round(y), width: round(contentSize.width), height: round(totalHeight)), contentSize.width / 2)
-        }
-
-        let buttonRectInScreen = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: buttonRectInScreen.midX, y: buttonRectInScreen.midY)) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-
-        let idealX = buttonRectInScreen.midX - contentSize.width / 2
-        let clampedX = min(max(idealX, visibleFrame.minX + 10), visibleFrame.maxX - contentSize.width - 10)
-        let topY = buttonRectInScreen.minY - 2
-        let originY = topY - totalHeight
-
-        let rawArrowX = buttonRectInScreen.midX - clampedX
-        let safeArrowX = min(max(rawArrowX, 26), contentSize.width - 26)
-
-        return (
-            panelRect: CGRect(
-                x: round(clampedX),
-                y: round(originY),
-                width: round(contentSize.width),
-                height: round(totalHeight)
-            ),
-            arrowCenterX: safeArrowX
-        )
+    private var buttonScreenRect: CGRect? {
+        guard let button = statusItem.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
-    /// Velocity-preserving spring resize matching DESIGN.md (`response: 0.26, dampingFraction: 0.90`).
-    /// Integrates an independent floating-point `animatedSize` (never rounded frame readbacks)
-    /// and clamps duration to `maxMorphDuration` so the timer can never spin indefinitely.
-    private func animateMorph(to desiredSize: CGSize) {
-        targetSize = desiredSize
-        morphStartTime = CACurrentMediaTime()
-        guard let popoverPanel = panel else { return }
-
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            stopMorphTimer()
-            animatedSize = desiredSize
-            currentVelocity = .zero
-            let frame = computeAnchoredFrame(contentSize: desiredSize)
-            popoverPanel.setFrame(frame.panelRect, display: true)
-            arrowView?.arrowCenterX = frame.arrowCenterX
-            return
-        }
-
-        if morphTimer != nil {
-            // Active spring timer automatically retargets to `targetSize` while preserving velocity!
-            return
-        }
-
-        animatedSize = CGSize(
-            width: popoverPanel.frame.width,
-            height: popoverPanel.frame.height - arrowHeight
+    /// Install the hosting hierarchy once per presentation.
+    private func configureCanvas(for panel: PopoverPanel) {
+        state.displayOptions = .current
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let button = buttonScreenRect ?? CGRect(x: visible.midX, y: visible.maxY, width: 0, height: 0)
+        let canvas = PopoverCanvasLayout(
+            buttonRect: button,
+            visibleFrame: visible,
+            minCardHeight: state.targetPopoverSize.height
         )
-
-        let omega = 2.0 * CGFloat.pi / 0.26
-        let zeta: CGFloat = 0.90
-        let stiffness = omega * omega
-        let damping = 2.0 * zeta * omega
-        var lastTick = CACurrentMediaTime()
-
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let popoverPanel = self.panel, popoverPanel.isVisible else {
-                    self?.stopMorphTimer()
-                    return
-                }
-                let now = CACurrentMediaTime()
-                let elapsed = now - self.morphStartTime
-                let dt = CGFloat(min(max(now - lastTick, 1.0 / 240.0), 1.0 / 30.0))
-                lastTick = now
-
-                let dx = self.targetSize.width - self.animatedSize.width
-                let dy = self.targetSize.height - self.animatedSize.height
-
-                let ax = stiffness * dx - damping * self.currentVelocity.width
-                let ay = stiffness * dy - damping * self.currentVelocity.height
-
-                self.currentVelocity.width += ax * dt
-                self.currentVelocity.height += ay * dt
-
-                self.animatedSize.width += self.currentVelocity.width * dt
-                self.animatedSize.height += self.currentVelocity.height * dt
-
-                let settled = abs(dx) < 0.35 && abs(dy) < 0.35
-                    && abs(self.currentVelocity.width) < 1.5
-                    && abs(self.currentVelocity.height) < 1.5
-
-                if settled || elapsed >= self.maxMorphDuration {
-                    self.animatedSize = self.targetSize
-                    self.currentVelocity = .zero
-                    let finalFrame = self.computeAnchoredFrame(contentSize: self.targetSize)
-                    popoverPanel.setFrame(finalFrame.panelRect, display: true)
-                    self.arrowView?.arrowCenterX = finalFrame.arrowCenterX
-                    self.stopMorphTimer()
-                    return
-                }
-
-                let stepFrame = self.computeAnchoredFrame(contentSize: self.animatedSize)
-                popoverPanel.setFrame(stepFrame.panelRect, display: true)
-                self.arrowView?.arrowCenterX = stepFrame.arrowCenterX
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        morphTimer = timer
+        state.canvasLayout = canvas
+        panel.setFrame(canvas.frame, display: false)
+        let container = PopoverCanvasView(frame: CGRect(origin: .zero, size: canvas.frame.size),
+                                          card: canvas.card(for: state.targetPopoverSize))
+        let root = MenuBarPopoverView(
+            state: state,
+            actions: actions,
+            canvas: canvas,
+            onCardChanged: { [weak self, weak container] card in
+                // Non-observable presentation state, never fed back into SwiftUI layout.
+                container?.card = card
+                self?.updateMousePassthrough()
+            },
+            onRequestExpandCanvas: { [weak self] requiredHeight in
+                self?.expandCanvasIfNeeded(for: requiredHeight)
+            },
+            onRequestCollapse: { [weak self] in self?.selectTab(nil) },
+            onRequestSwitchTab: { [weak self] tab in self?.selectTab(tab) },
+            onRequestOpenSettings: { [weak self] tab in self?.selectTab(tab) }
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.sizingOptions = []
+        hosting.frame = container.bounds
+        container.addSubview(hosting)
+        container.install(in: panel, layout: canvas)
+        canvasView = container
+        container.layoutSubtreeIfNeeded()
+        pointerLocation = NSEvent.mouseLocation
+        updateMousePassthrough()
     }
 
-    private func stopMorphTimer() {
-        morphTimer?.invalidate()
-        morphTimer = nil
+    private func refreshCanvasLayoutIfNeeded() {
+        guard isPopoverVisible, let current = state.canvasLayout,
+              let button = buttonScreenRect, let visible = statusItem.button?.window?.screen?.visibleFrame,
+              let updated = current.reanchoredIfNeeded(
+                buttonRect: button, visibleFrame: visible, requiredHeight: state.targetPopoverSize.height
+              ) else { return }
+        applyCanvasLayout(updated)
+    }
+
+    private func expandCanvasIfNeeded(for requiredHeight: CGFloat) {
+        guard let expanded = state.canvasLayout?.expandedIfNeeded(for: requiredHeight) else { return }
+        applyCanvasLayout(expanded)
+    }
+
+    private func applyCanvasLayout(_ layout: PopoverCanvasLayout) {
+        guard let panel else { return }
+        state.canvasLayout = layout
+        if panel.frame != layout.frame {
+            panel.setFrame(layout.frame, display: false)
+        }
+        canvasView?.updateLayout(layout)
+        updateMousePassthrough()
+    }
+
+    private func selectTab(_ tab: WorkbenchTab?) {
+        let previous = state.expandedTab
+        cancelHotkeyRecording()
+        if previous == .permissions && tab != .permissions {
+            state.isScreenRowDetached = false
+            actions.cancelPendingPermissionFlow()
+        }
+        state.previousTab = previous ?? .general
+        state.expandedTab = tab
+        if tab == .permissions { actions.refreshPermissionsNow() }
+    }
+
+    private func containsCard(_ point: CGPoint) -> Bool {
+        guard let panel, let canvasView, panel.frame.contains(point) else { return false }
+        let local = canvasView.convert(panel.convertPoint(fromScreen: point), from: nil)
+        return canvasView.card.contains(local)
+    }
+
+    // A nil NSView hit alone cannot forward a click to another application's window.
+    private func updateMousePassthrough() {
+        guard let panel, !isClosing else { return }
+        let passThrough = panel.frame.contains(pointerLocation) && !containsCard(pointerLocation)
+        if panel.ignoresMouseEvents != passThrough { panel.ignoresMouseEvents = passThrough }
+    }
+
+    private static func isPointerMoveEvent(_ type: NSEvent.EventType) -> Bool {
+        type == .mouseMoved
+            || type == .leftMouseDragged
+            || type == .rightMouseDragged
+            || type == .otherMouseDragged
     }
 
     // MARK: - Event Monitors (Click Outside, Esc, ⌘,, ⌘Q)
@@ -468,7 +376,7 @@ public final class StatusBarController: NSObject {
         removeMonitors()
 
         if let popoverPanel = panel {
-            resignKeyObserver = NotificationCenter.default.addObserver(
+            monitors.resignKeyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification,
                 object: popoverPanel,
                 queue: .main
@@ -481,24 +389,57 @@ public final class StatusBarController: NSObject {
             }
         }
 
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        monitors.screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isPopoverVisible else { return }
-                let clickPoint = NSEvent.mouseLocation
-                if let btn = self.statusItem.button, let btnWin = btn.window {
-                    let btnRect = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
-                    if btnRect.contains(clickPoint) {
-                        return
-                    }
-                }
-                if let frame = self.panel?.frame, frame.contains(clickPoint) {
-                    return
-                }
-                self.closePopover()
+                self?.refreshCanvasLayoutIfNeeded()
             }
         }
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let window = statusItem.button?.window {
+            for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+                let observer = NotificationCenter.default.addObserver(
+                    forName: name, object: window, queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in self?.refreshCanvasLayoutIfNeeded() }
+                }
+                monitors.statusWindowObservers.append(observer)
+            }
+        }
+
+        let mouseEvents: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown
+        ]
+        monitors.globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self] event in
+            guard let self, self.isPopoverVisible else { return }
+            if Self.isPointerMoveEvent(event.type) {
+                self.pointerLocation = NSEvent.mouseLocation
+                self.updateMousePassthrough()
+                return
+            }
+            let point = NSEvent.mouseLocation
+            guard self.buttonScreenRect?.contains(point) != true, !self.containsCard(point) else { return }
+            self.closePopover()
+        }
+        monitors.localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self] event in
+            guard let self, self.isPopoverVisible else { return event }
+            if Self.isPointerMoveEvent(event.type) {
+                self.pointerLocation = NSEvent.mouseLocation
+                self.updateMousePassthrough()
+            } else if event.window === self.panel, let panel = self.panel {
+                let point = panel.convertPoint(toScreen: event.locationInWindow)
+                if self.buttonScreenRect?.contains(point) != true, !self.containsCard(point) {
+                    self.closePopover()
+                    return nil
+                }
+            }
+            return event
+        }
+
+        monitors.localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isPopoverVisible, event.window === self.panel else {
                 return event
             }
@@ -538,10 +479,7 @@ public final class StatusBarController: NSObject {
             // ⌘, opens Settings (General)
             if flags == .command && event.charactersIgnoringModifiers == "," {
                 if self.state.expandedTab == nil {
-                    self.state.previousTab = .general
-                    self.state.expandedTab = .general
-                    self.state.measuredSettingsContentHeight = 0
-                    self.animateMorph(to: self.state.targetPopoverSize)
+                    self.selectTab(.general)
                 }
                 return nil
             }
@@ -554,13 +492,8 @@ public final class StatusBarController: NSObject {
 
             // Esc returns from Settings to Menu (cancelling pending permission flow if leaving Permissions), or closes Menu popover
             if event.keyCode == UInt16(kVK_Escape) {
-                if let current = self.state.expandedTab {
-                    self.state.expandedTab = nil
-                    if current == .permissions {
-                        self.state.isScreenRowDetached = false
-                        self.actions.cancelPendingPermissionFlow()
-                    }
-                    self.animateMorph(to: self.state.targetPopoverSize)
+                if self.state.expandedTab != nil {
+                    self.selectTab(nil)
                 } else {
                     self.closePopover()
                 }
@@ -572,30 +505,58 @@ public final class StatusBarController: NSObject {
     }
 
     private func removeMonitors() {
-        if let g = globalClickMonitor { NSEvent.removeMonitor(g); globalClickMonitor = nil }
-        if let l = localKeyMonitor { NSEvent.removeMonitor(l); localKeyMonitor = nil }
-        if let obs = resignKeyObserver { NotificationCenter.default.removeObserver(obs); resignKeyObserver = nil }
+        monitors.removeAll()
     }
 }
 
-/// Crisp opaque popover background shape with top pointer arrow & 1px hairline stroke.
+/// Match the SwiftUI canvas coordinate system. Padding, rounded corners and the
+/// menu bar gap must never hit an overflowing child control.
 @MainActor
-private final class ArrowPopoverBackgroundView: NSView {
-    let arrowHeight: CGFloat
-    let cornerRadius: CGFloat
-    var arrowCenterX: CGFloat = 184 {
-        didSet {
-            if abs(arrowCenterX - oldValue) > 0.25 {
-                needsDisplay = true
-            }
+final class PopoverCanvasView: NSView {
+    var card: PopoverCard {
+        didSet { if pose != .identity { apply(pose) } }
+    }
+    private var canvasLayout: PopoverCanvasLayout?
+    private(set) var pose = PopoverPose.identity
+
+    // The panel resizes its content view. Scale a child instead, keeping the
+    // hosting view in logical points so AppKit also converts input correctly.
+    private final class Stage: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let hit = super.hitTest(point)
+            return hit === self ? nil : hit
         }
     }
 
-    init(frame: NSRect, arrowHeight: CGFloat, cornerRadius: CGFloat) {
-        self.arrowHeight = arrowHeight
-        self.cornerRadius = cornerRadius
+    func install(in panel: NSPanel, layout: PopoverCanvasLayout) {
+        let stage = Stage(frame: bounds)
+        autoresizesSubviews = false
+        stage.addSubview(self)
+        panel.contentView = stage
+        updateLayout(layout)
+    }
+
+    func updateLayout(_ layout: PopoverCanvasLayout) {
+        canvasLayout = layout
+        apply(pose)
+        subviews.first?.frame = bounds
+    }
+
+    func apply(_ pose: PopoverPose) {
+        guard let canvasLayout else { return }
+        self.pose = pose
+        let anchor = canvasLayout.presentationAnchor(for: card)
+        let size = canvasLayout.frame.size
+        frame = CGRect(x: anchor.x * (1 - pose.scale),
+                       y: anchor.y * (1 - pose.scale) + pose.offsetY,
+                       width: size.width * pose.scale, height: size.height * pose.scale)
+        bounds = CGRect(origin: .zero, size: size)
+    }
+
+    init(frame: CGRect, card: PopoverCard) {
+        self.card = card
         super.init(frame: frame)
-        wantsLayer = true
     }
 
     @available(*, unavailable)
@@ -603,75 +564,97 @@ private final class ArrowPopoverBackgroundView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var isOpaque: Bool { false }
+    override var isFlipped: Bool { true }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard card.contains(convert(point, from: superview)) else { return nil }
+        return super.hitTest(point)
+    }
+}
+
+struct PopoverPose: Equatable {
+    let scale: CGFloat
+    let offsetY: CGFloat
+    let alpha: CGFloat
+
+    static let identity = Self(scale: 1, offsetY: 0, alpha: 1)
+    static let initial = Self(scale: 0.94, offsetY: -6, alpha: 0)
+    static let tucked = Self(scale: 0.96, offsetY: -5, alpha: 0)
+
+    func interpolated(to target: Self, progress: CGFloat, reduced: Bool) -> Self {
+        let t = min(1, max(0, progress))
+        return Self(scale: reduced ? 1 : scale + (target.scale - scale) * t,
+                    offsetY: reduced ? 0 : offsetY + (target.offsetY - offsetY) * t,
+                    alpha: alpha + (target.alpha - alpha) * t)
+    }
+}
+
+/// A single display clock writes the actual panel alpha and canvas geometry.
+/// Reversals start at the last submitted frame, never at an animator's target.
+@MainActor
+final class PopoverPresentation {
+    private var link: CADisplayLink?
+    private var render: ((TimeInterval) -> Void)?
+    private(set) var presentationGeneration: UInt64 = 0
+    private(set) var isClosing = false
+
+    func show(panel: NSPanel, canvas: PopoverCanvasView, onFrame: @escaping () -> Void) {
+        // A second show(tab:) during unfold only changes the document.
+        if panel.isVisible && !isClosing { return }
+        animate(panel: panel, canvas: canvas, closing: false, onFrame: onFrame, onHidden: {})
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds
-        let bodyRect = NSRect(
-            x: rect.minX + 0.5,
-            y: rect.minY + 0.5,
-            width: rect.width - 1.0,
-            height: rect.height - arrowHeight - 1.0
-        )
+    func close(panel: NSPanel, canvas: PopoverCanvasView, onHidden: @escaping () -> Void) {
+        panel.ignoresMouseEvents = true
+        animate(panel: panel, canvas: canvas, closing: true, onFrame: {}, onHidden: onHidden)
+    }
 
-        let arrowHalfWidth: CGFloat = 9.0
-        let ax = min(max(arrowCenterX, bodyRect.minX + cornerRadius + arrowHalfWidth), bodyRect.maxX - cornerRadius - arrowHalfWidth)
-        let r = min(cornerRadius, min(bodyRect.width, bodyRect.height) / 2)
-
-        // AppKit non-flipped coords: top edge is bodyRect.maxY, arrow tip is bodyRect.maxY + arrowHeight
-        let path = NSBezierPath()
-        // Start right after top-left corner curve, go clockwise along top edge into the arrow
-        path.move(to: NSPoint(x: bodyRect.minX + r, y: bodyRect.maxY))
-        path.line(to: NSPoint(x: ax - arrowHalfWidth, y: bodyRect.maxY))
-        path.line(to: NSPoint(x: ax, y: bodyRect.maxY + arrowHeight - 0.5))
-        path.line(to: NSPoint(x: ax + arrowHalfWidth, y: bodyRect.maxY))
-        path.line(to: NSPoint(x: bodyRect.maxX - r, y: bodyRect.maxY))
-
-        // Top-right corner
-        path.appendArc(
-            withCenter: NSPoint(x: bodyRect.maxX - r, y: bodyRect.maxY - r),
-            radius: r,
-            startAngle: 90,
-            endAngle: 0,
-            clockwise: true
-        )
-        // Right edge + bottom-right corner
-        path.appendArc(
-            withCenter: NSPoint(x: bodyRect.maxX - r, y: bodyRect.minY + r),
-            radius: r,
-            startAngle: 0,
-            endAngle: -90,
-            clockwise: true
-        )
-        // Bottom edge + bottom-left corner
-        path.appendArc(
-            withCenter: NSPoint(x: bodyRect.minX + r, y: bodyRect.minY + r),
-            radius: r,
-            startAngle: -90,
-            endAngle: -180,
-            clockwise: true
-        )
-        // Left edge + top-left corner
-        path.appendArc(
-            withCenter: NSPoint(x: bodyRect.minX + r, y: bodyRect.maxY - r),
-            radius: r,
-            startAngle: 180,
-            endAngle: 90,
-            clockwise: true
-        )
-        path.close()
-
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            SnapCatTokens.surfaceNS.setFill()
-            path.fill()
-            SnapCatTokens.hairlineNS.setStroke()
-            path.lineWidth = 1.0
-            path.stroke()
+    private func animate(panel: NSPanel, canvas: PopoverCanvasView, closing: Bool,
+                         onFrame: @escaping () -> Void, onHidden: @escaping () -> Void) {
+        link?.invalidate()
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
+        isClosing = closing
+        let start = panel.isVisible ? canvas.pose : .initial
+        let end: PopoverPose = closing ? .tucked : .identity
+        let duration = closing ? SnapCatTokens.Motion.tuckDuration : SnapCatTokens.Motion.unfoldDuration
+        var reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let began = CACurrentMediaTime()
+        render = { [weak self] now in
+            guard let self, generation == self.presentationGeneration else { return }
+            reduced = reduced || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let interval = reduced ? SnapCatTokens.Motion.reducedFadeDuration : duration
+            let t = min(1, max(0, (now - began) / interval))
+            let progress = reduced ? t : closing ? t * t : 1 - pow(1 - t, 3)
+            let pose = start.interpolated(to: end, progress: progress, reduced: reduced)
+            canvas.apply(pose)
+            panel.alphaValue = pose.alpha
+            onFrame()
+            guard t >= 1, generation == self.presentationGeneration else { return }
+            self.link?.invalidate()
+            self.link = nil
+            self.render = nil
+            if closing {
+                panel.orderOut(nil)
+                canvas.apply(.identity)
+                panel.alphaValue = 1
+                panel.ignoresMouseEvents = false
+                self.isClosing = false
+                onHidden()
+            }
         }
+        render?(began)
+        guard let screen = panel.screen ?? NSScreen.main else {
+            render?(.infinity)
+            return
+        }
+        let clock = screen.displayLink(target: self, selector: #selector(tick(_:)))
+        link = clock
+        clock.add(to: .main, forMode: .common)
+    }
+
+    @objc private func tick(_ sender: CADisplayLink) {
+        guard sender === link else { return }
+        render?(CACurrentMediaTime())
     }
 }

@@ -86,11 +86,11 @@ public final class CaptureOverlayWindowController: ScreenshotFlowControlling {
     }
 
     fileprivate func handle(_ event: NSEvent, in panel: CapturePanel) -> Bool {
-        guard isActive, savePanel == nil, !(panel.firstResponder is NSTextView) else {
-            return false
-        }
+        guard isActive, savePanel == nil else { return false }
+        if event.keyCode == 53, selectedCanvas?.dismissFontList() == true { return true }
+        guard !(panel.firstResponder is NSTextView) else { return false }
         if event.keyCode == 53 {
-            dismiss()
+            if selectedCanvas?.deselectAnnotation() != true { dismiss() }
             return true
         }
         guard let canvas = selectedCanvas else { return false }
@@ -98,12 +98,14 @@ public final class CaptureOverlayWindowController: ScreenshotFlowControlling {
             canvas.changeHistory(redo: event.modifierFlags.contains(.shift))
             return true
         }
+        let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
         switch event.keyCode {
+        case 51, 117: return canvas.deleteSelectedAnnotation()
         case 36, 76: copySelection()
-        case 123: canvas.nudge(dx: -1, dy: 0)
-        case 124: canvas.nudge(dx: 1, dy: 0)
-        case 125: canvas.nudge(dx: 0, dy: 1)
-        case 126: canvas.nudge(dx: 0, dy: -1)
+        case 123: canvas.nudge(dx: -step, dy: 0)
+        case 124: canvas.nudge(dx: step, dy: 0)
+        case 125: canvas.nudge(dx: 0, dy: step)
+        case 126: canvas.nudge(dx: 0, dy: -step)
         default: return false
         }
         return true
@@ -114,9 +116,34 @@ public final class CaptureOverlayWindowController: ScreenshotFlowControlling {
         do {
             let image = try canvas.renderSelection()
             try ClipboardService.copyImage(image)
-            finish(.copiedToClipboard)
+            finish(Self.autoSaveCopiedImage(image, in: saveDirectory))
         } catch {
             canvas.showFailure(error.localizedDescription)
+        }
+    }
+
+    // The clipboard already holds the image. A disk failure must still close the overlay.
+    static func autoSaveCopiedImage(
+        _ image: CGImage,
+        in directory: URL,
+        now: Date = Date(),
+        writePNG: (CGImage, URL) throws -> Void = { try AnnotationRenderer.writePNG($0, to: $1) }
+    ) -> ScreenshotFlowOutcome {
+        guard let url = try? OutputPathManager.reserveUniqueFileURL(
+            in: directory, now: now, fileExtension: "png"
+        ) else { return .copiedToClipboard }
+
+        do {
+            try writePNG(image, url)
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let bytes = attributes[.size] as? NSNumber, bytes.int64Value > 0 else {
+                throw ScreenshotError.saveFailed("无法读取有效文件大小。")
+            }
+            let size = PixelSize(width: image.width, height: image.height)
+            return .copiedAndSaved(url, size, bytes.int64Value)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            return .copiedToClipboard
         }
     }
 
@@ -183,7 +210,7 @@ private final class CapturePanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown, canvas?.commitTextBeforeOutput(event) == true { return }
+        if event.type == .leftMouseDown, canvas?.prepareForMouseDown(event) == true { return }
         if event.type == .keyDown, canvas?.controller?.handle(event, in: self) == true { return }
         super.sendEvent(event)
     }

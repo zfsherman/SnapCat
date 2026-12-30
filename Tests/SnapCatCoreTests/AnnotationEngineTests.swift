@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -555,6 +556,64 @@ struct AnnotationEngineTests {
         #expect(doc.items.first?.color == .green)
     }
 
+    @Test("Redaction dots, lines and curves affect only the brushed area and fail closed")
+    func redactionBrushCoverage() throws {
+        let base = try makeAsymmetricCheckerboardImage(width: 240, height: 200, cellSize: 4)
+        let crop = CGRect(x: 0, y: 0, width: 240, height: 200)
+        let original = try readRGBA8Pixels(from: base)
+        let failing = AnnotationRenderer(redactionProvider: { _, _, _, _, _ in nil })
+        let start = CGPoint(x: 40, y: 40)
+        let cases: [(String, [CGPoint], CGPoint, CGPoint)] = [
+            ("dot", [start], start, CGPoint(x: 48, y: 48)),
+            ("horizontal", [start, CGPoint(x: 160, y: 40)], CGPoint(x: 100, y: 40), CGPoint(x: 100, y: 54)),
+            ("vertical", [start, CGPoint(x: 40, y: 160)], CGPoint(x: 40, y: 100), CGPoint(x: 54, y: 100)),
+            ("curve", [start, CGPoint(x: 40, y: 140), CGPoint(x: 180, y: 140)],
+             CGPoint(x: 110, y: 140), CGPoint(x: 130, y: 80))
+        ]
+        for tool in [AnnotationTool.mosaic, .blur] {
+            for (name, points, inside, outside) in cases {
+                let item = AnnotationItem(tool: tool, startPoint: start, endPoint: try #require(points.last), points: points)
+                if name == "horizontal" { #expect(item.boundingRect.height == 0) }
+                let output = try AnnotationRenderer().render(
+                    baseImage: base, cropRectInImagePixels: crop, scaleFactor: 1, items: [item]
+                )
+                let pixels = try readRGBA8Pixels(from: output)
+                func changes(around point: CGPoint, radius: CGFloat) -> Int {
+                    countChangedPixels(before: original, after: pixels, width: 240,
+                                       inRect: CGRect(origin: point, size: .zero).insetBy(dx: -radius, dy: -radius))
+                }
+                #expect(changes(around: inside, radius: 5) > 20, "\(tool) \(name) missed its target")
+                #expect(changes(around: outside, radius: 1) == 0, "\(tool) \(name) exceeded its mask")
+                #expect(changes(around: CGPoint(x: 210, y: 170), radius: 20) == 0)
+                do {
+                    _ = try failing.render(baseImage: base, cropRectInImagePixels: crop, scaleFactor: 1, items: [item])
+                    Issue.record("Missing renderFailed for \(tool) \(name)")
+                } catch ScreenshotError.renderFailed {}
+            }
+        }
+    }
+
+    @Test("Extending a horizontal mosaic stroke keeps existing cells fixed")
+    func redactionBrushStableGrid() throws {
+        let base = try makeAsymmetricCheckerboardImage(width: 240, height: 200, cellSize: 4)
+        func pixels(endingAt x: CGFloat) throws -> [UInt8] {
+            let start = CGPoint(x: 40, y: 40)
+            let end = CGPoint(x: x, y: 40)
+            let item = AnnotationItem(tool: .mosaic, startPoint: start, endPoint: end, points: [start, end])
+            let image = try AnnotationRenderer().render(
+                baseImage: base, cropRectInImagePixels: CGRect(x: 0, y: 0, width: 240, height: 200),
+                scaleFactor: 1, items: [item]
+            )
+            return try readRGBA8Pixels(from: image)
+        }
+        let region = CGRect(x: 50, y: 34, width: 90, height: 12)
+        let short = try pixels(endingAt: 150)
+        let long = try pixels(endingAt: 160)
+        let original = try readRGBA8Pixels(from: base)
+        #expect(countChangedPixels(before: original, after: short, width: 240, inRect: region) > 200)
+        #expect(countChangedPixels(before: short, after: long, width: 240, inRect: region) == 0)
+    }
+
     @Test("Redaction fails closed by throwing ScreenshotError.renderFailed instead of exporting unredacted image")
     func redactionFailureThrowsInsteadOfLeakingOriginal() throws {
         let failingRenderer = AnnotationRenderer(redactionProvider: { _, _, _, _, _ in nil })
@@ -868,5 +927,473 @@ struct AnnotationEngineTests {
             }
         }
         return count > 0 ? totalBlue / Double(count) : 0
+    }
+}
+
+extension AnnotationEngineTests {
+    @Test("Only editable ink participates in front-to-back picking")
+    func editableInk() {
+        let start = CGPoint(x: 20, y: 20)
+        let end = CGPoint(x: 220, y: 120)
+        let center = CGPoint(x: 120, y: 70)
+        let box = AnnotationItem(tool: .rectangle, startPoint: start, endPoint: end)
+        let oval = AnnotationItem(tool: .ellipse, startPoint: end, endPoint: start)
+        let arrow = AnnotationItem(tool: .arrow, sizePreset: .large, startPoint: .init(x: 20, y: 70),
+                                   endPoint: .init(x: 220, y: 70))
+        let line = AnnotationItem(tool: .brush, points: [start, center, .init(x: 200, y: 20)])
+        let dot = AnnotationItem(tool: .brush, points: [center])
+        let badge = AnnotationItem(tool: .stepNumber, startPoint: center, stepNumber: 1)
+        let text = AnnotationItem(tool: .text, startPoint: center, endPoint: end, text: "标注\nSnapCat")
+        let editable = [box, oval, arrow, line, dot, badge, text]
+        for item in editable { #expect(item.tool.isSelectable) }
+        func pick(_ x: CGFloat, _ y: CGFloat, _ items: [AnnotationItem]) -> AnnotationItem? {
+            AnnotationGeometry.hitTest(point: CGPoint(x: x, y: y), in: items)
+        }
+        #expect(pick(120, 70, [box, oval]) == nil)
+        #expect(pick(120, 28, [box]) == box)
+        #expect(pick(120, 29, [box]) == nil)
+        #expect(pick(20, 20, [oval]) == nil)
+        #expect(pick(120, 13, [box, oval]) == oval)
+        #expect(pick(120, 13, [oval, box]) == box)
+        #expect(pick(120, 70, [arrow, box, oval]) == arrow)
+        #expect(pick(195.5, 79, [arrow]) == arrow)
+        #expect(pick(170, 81, [arrow]) == nil)
+        #expect(AnnotationGeometry.visualBounds(for: arrow).height == 21)
+        #expect(pick(70, 45, [line]) == line)
+        #expect(pick(160, 45, [line]) == line)
+        #expect(pick(120, 30, [line]) == nil)
+        #expect(pick(127, 70, [dot]) == dot)
+        #expect(pick(129, 70, [dot]) == nil)
+        #expect(AnnotationGeometry.visualBounds(for: dot).width == dot.sizePreset.strokeWidth)
+        #expect(pick(138, 70, [badge]) == badge)
+        #expect(pick(137, 87, [badge]) == nil)
+        #expect(AnnotationGeometry.visualBounds(for: badge) == CGRect(x: 106, y: 56, width: 28, height: 28))
+        let bounds = AnnotationGeometry.visualBounds(for: text)
+        #expect(bounds.height > 40 && bounds.width <= 100)
+        #expect(pick(bounds.midX, bounds.maxY + 3, [text]) == text)
+        #expect(pick(bounds.midX, bounds.maxY + 5, [text]) == nil)
+    }
+
+    @Test("Legacy boxes and freehand masks never intercept ink or transform", arguments: [AnnotationTool.mosaic, .blur])
+    func passThroughMasks(tool: AnnotationTool) {
+        #expect(!tool.isSelectable)
+        let p = CGPoint(x: 30, y: 30)
+        let ink = AnnotationItem(tool: .stepNumber, startPoint: p)
+        for points: [CGPoint] in [[], [p], [.zero, p]] {
+            let mask = AnnotationItem(tool: tool, startPoint: .zero, endPoint: .init(x: 60, y: 60), points: points)
+            #expect(AnnotationGeometry.hitTest(point: p, in: [mask]) == nil)
+            #expect(AnnotationGeometry.hitTest(point: p, in: [ink, mask]) == ink)
+            #expect(AnnotationGeometry.hitTest(point: p, in: [mask, ink]) == ink)
+            let delta = CGSize(width: 20, height: 10)
+            #expect(AnnotationGeometry.translated(mask, by: delta) == mask)
+            #expect(AnnotationGeometry.resized(mask, handle: .topLeft, delta: delta) == mask)
+        }
+    }
+
+    @Test("Move all editable coordinates and keep arrow endpoint edits independent")
+    func moveInk() {
+        let end = CGPoint(x: 80, y: 60)
+        let target = CGPoint(x: 50, y: 5)
+        for tool in AnnotationTool.allCases where tool.isSelectable {
+            let item = AnnotationItem(tool: tool, endPoint: end, points: [.zero, end])
+            let moved = AnnotationGeometry.translated(item, by: CGSize(width: 50, height: 5))
+            #expect(moved.id == item.id)
+            #expect(moved.startPoint == target)
+            #expect(moved.endPoint == CGPoint(x: 130, y: 65))
+            #expect(moved.points == [target, moved.endPoint])
+        }
+        let arrow = AnnotationItem(tool: .arrow, endPoint: end)
+        let a = AnnotationGeometry.movedArrowEndpoint(arrow, isStart: true, to: target)
+        let b = AnnotationGeometry.movedArrowEndpoint(arrow, isStart: false, to: target)
+        #expect(a.startPoint == target && a.endPoint == end)
+        #expect(b.startPoint == .zero && b.endPoint == target)
+        #expect(AnnotationGeometry.movedArrowEndpoint(arrow, isStart: true, to: end) == arrow)
+    }
+
+    @Test("Resize against fixed opposite edges", arguments: SelectionHandle.allCases)
+    func resizeInk(handle: SelectionHandle) {
+        let delta = CGSize(width: [.left, .topLeft, .bottomLeft].contains(handle) ? 500 : -500,
+                           height: [.top, .topLeft, .topRight].contains(handle) ? 500 : -500)
+        let original = CGRect(x: 30, y: 30, width: 100, height: 100)
+        let expected = SelectionGeometry.resizedRect(from: original, handle: handle, delta: delta,
+                                                      bounds: .infinite, minimumSize: .init(width: 12, height: 12))
+        for tool in [AnnotationTool.rectangle, .ellipse, .brush] {
+            let end = CGPoint(x: 130, y: 130)
+            let item = AnnotationItem(tool: tool, startPoint: end, endPoint: original.origin,
+                                      points: [end, .init(x: 80, y: 80), original.origin])
+            let changed = AnnotationGeometry.resized(item, handle: handle, delta: delta)
+            if tool == .brush {
+                if [.left, .right, .top, .bottom].contains(handle) {
+                    #expect(changed == item)
+                    continue
+                }
+                #expect(changed.points == [changed.startPoint, CGPoint(x: expected.midX, y: expected.midY), changed.endPoint])
+            }
+            #expect(changed.boundingRect == expected)
+        }
+    }
+
+    @Test("Horizontal, vertical and dot strokes stay finite and text reflows from both sides")
+    func resizeDegenerateInkAndText() {
+        for end in [CGPoint(x: 100, y: 0), CGPoint(x: 0, y: 60), .zero] {
+            let line = AnnotationItem(tool: .brush, endPoint: end, points: end == .zero ? [.zero] : [.zero, end])
+            let changed = AnnotationGeometry.resized(line, handle: .bottomRight, delta: .init(width: 20, height: 20))
+            #expect(changed.points.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+            if end.x > 0 { #expect(changed.endPoint == CGPoint(x: 120, y: 0)) }
+            if end.y > 0 { #expect(changed.endPoint == CGPoint(x: 0, y: 80)) }
+        }
+        let text = AnnotationItem(tool: .text, endPoint: .init(x: 300, y: 0), text: "SnapCat 标注换行测试")
+        for side in [SelectionHandle.left, .right] {
+            let changed = AnnotationGeometry.resized(text, handle: side,
+                                                      delta: .init(width: side == .left ? 400 : -400, height: 10))
+            #expect(changed.endPoint.x - changed.startPoint.x == 48)
+            #expect(changed.startPoint.x == (side == .left ? 252 : 0))
+            #expect(AnnotationGeometry.visualBounds(for: changed).height > AnnotationGeometry.visualBounds(for: text).height)
+        }
+    }
+
+    @Test("Resizing narrow small-font text aligns right bound to minimumTextWidth without jumping")
+    func resizeNarrowSmallFontTextUsesMinimumTextWidth() {
+        for size: CGFloat in [12, 16, 20] {
+            let minimum: CGFloat = 48
+            let start = CGPoint(x: 100, y: 80)
+            let narrow = AnnotationItem(
+                tool: .text,
+                customFontSize: size,
+                startPoint: start,
+                endPoint: start,
+                text: "Hi"
+            )
+            let leftShrink = AnnotationGeometry.resized(narrow, handle: .left, delta: CGSize(width: 10, height: 0))
+            #expect(leftShrink.startPoint.x == start.x)
+            #expect(leftShrink.endPoint.x == start.x + minimum)
+
+            let leftExpand = AnnotationGeometry.resized(narrow, handle: .left, delta: CGSize(width: -20, height: 0))
+            #expect(leftExpand.startPoint.x == start.x - 20)
+            #expect(leftExpand.endPoint.x == start.x + minimum)
+
+            let rightExpand = AnnotationGeometry.resized(narrow, handle: .right, delta: CGSize(width: 15, height: 0))
+            #expect(rightExpand.startPoint.x == start.x)
+            #expect(rightExpand.endPoint.x == start.x + minimum + 15)
+
+            let rightShrink = AnnotationGeometry.resized(narrow, handle: .right, delta: CGSize(width: -15, height: 0))
+            #expect(rightShrink.startPoint.x == start.x)
+            #expect(rightShrink.endPoint.x == start.x + minimum)
+        }
+    }
+
+    @Test("Legacy seeded history, draft updates and identity survive branch changes")
+    func seededHistory() {
+        let a = AnnotationItem(tool: .text, text: "原文")
+        let b = AnnotationItem(tool: .mosaic, points: [.zero])
+        let c = AnnotationItem(tool: .ellipse)
+        var doc = AnnotationDocument(items: [a], redoStack: [c, b])
+        doc.updateLast(clearsRedoStack: false) { $0.text = "草稿" }
+        #expect(doc.redoStack == [c, b])
+        #expect(doc.redo() == b)
+        #expect(doc.redo() == c)
+        #expect(doc.items.map(\.id) == [a.id, b.id, c.id])
+        #expect(doc.items[0].text == "草稿")
+        doc.undo()
+        var replacement = a
+        replacement.id = UUID()
+        doc.replace(id: a.id, with: replacement)
+        #expect(doc.items == [a, b])
+        #expect(!doc.canRedo)
+        doc.undo()
+        #expect(doc.items[0].text == "草稿")
+        doc.undo()
+        doc.undo()
+        #expect(!doc.canUndo && doc.items.isEmpty)
+        doc.clear()
+        #expect(!doc.canRedo)
+    }
+
+    @Test("A deletion can be undone on an empty canvas and narrow ellipses retain hollow centers")
+    func restoreOnlyItem() {
+        let oval = AnnotationItem(tool: .ellipse, endPoint: .init(x: 400, y: 20))
+        #expect(!AnnotationGeometry.contains(.init(x: 200, y: 10), in: oval))
+        #expect(AnnotationGeometry.contains(.init(x: 200, y: 2), in: oval))
+        #expect(AnnotationGeometry.contains(.init(x: 407, y: 10), in: oval))
+        var doc = AnnotationDocument(items: [oval])
+        doc.remove(id: oval.id)
+        #expect(doc.canUndo && doc.items.isEmpty)
+        doc.undo()
+        #expect(doc.items == [oval])
+        doc.redo()
+        #expect(doc.items.isEmpty)
+    }
+
+    @Test("Mixed edit snapshots restore exact order, masks, selection identities and numbering")
+    func mixedEditSnapshots() throws {
+        var doc = AnnotationDocument()
+        var states: [[AnnotationItem]] = [[]]
+        for tool in AnnotationTool.allCases {
+            doc.append(AnnotationItem(tool: tool, endPoint: CGPoint(x: 70, y: 90), stepNumber: tool == .stepNumber ? 1 : nil))
+            states.append(doc.items)
+        }
+        let original = doc.items[2]
+        let moved = AnnotationGeometry.translated(original, by: CGSize(width: 10, height: -5))
+        doc.replace(id: original.id, with: moved)
+        states.append(doc.items)
+        doc.update(id: original.id) { $0.color = .green; $0.sizePreset = .large }
+        states.append(doc.items)
+        #expect(doc.item(withID: original.id)?.color == .green)
+        #expect(doc.remove(id: original.id)?.sizePreset == .large)
+        states.append(doc.items)
+        for expected in states.dropLast().reversed() {
+            #expect(doc.undo() != nil)
+            #expect(doc.items == expected)
+        }
+        #expect(!doc.canUndo)
+        for expected in states.dropFirst() {
+            #expect(doc.redo() != nil)
+            #expect(doc.items == expected)
+        }
+        let second = doc.appendStepNumber(at: .zero)
+        let first = try #require(doc.items.first { $0.stepNumber == 1 })
+        doc.remove(id: first.id)
+        #expect(doc.nextStepNumber == 3)
+        doc.remove(id: second.id)
+        #expect(doc.nextStepNumber == 1)
+        doc.undo()
+        doc.replace(id: second.id, with: second)
+        doc.update(id: second.id) { $0.color = .red }
+        #expect(doc.remove(id: UUID()) == nil)
+        #expect(doc.canRedo)
+        doc.update(id: second.id) { $0.color = .green }
+        #expect(!doc.canRedo)
+        doc.undo()
+        #expect(doc.items.last == second)
+        doc.undo()
+        #expect(doc.items.contains(first))
+    }
+
+    @Test("Single-point and empty brush strokes stay unchanged on resize while retaining move")
+    func singlePointBrushResizeIsNoOp() {
+        let dot = AnnotationItem(
+            tool: .brush,
+            color: .blue,
+            sizePreset: .large,
+            startPoint: CGPoint(x: 120, y: 80),
+            endPoint: CGPoint(x: 120, y: 80),
+            points: [CGPoint(x: 120, y: 80)]
+        )
+        let emptyBrush = AnnotationItem(
+            tool: .brush,
+            color: .red,
+            sizePreset: .medium,
+            startPoint: CGPoint(x: 60, y: 60),
+            endPoint: CGPoint(x: 60, y: 60),
+            points: []
+        )
+        for item in [dot, emptyBrush] {
+            for handle in SelectionHandle.allCases {
+                let delta = CGSize(width: 40, height: -25)
+                #expect(AnnotationGeometry.resized(item, handle: handle, delta: delta) == item)
+            }
+        }
+        let moved = AnnotationGeometry.translated(dot, by: CGSize(width: 15, height: -10))
+        #expect(moved.startPoint == CGPoint(x: 135, y: 70))
+        #expect(moved.points == [CGPoint(x: 135, y: 70)])
+    }
+
+    @Test("Numeric sizes override legacy text presets without losing the fallback")
+    func numericFontSizeOptions() {
+        let sizes: [CGFloat] = [12, 14, 16, 18, 20, 24, 28, 32, 36, 48]
+        #expect(AnnotationItem.textFontSizeOptions == sizes)
+        #expect(AnnotationItem(tool: .text).effectiveFontSize == 20)
+        for preset in AnnotationSizePreset.allCases {
+            var item = AnnotationItem(tool: .text, sizePreset: preset)
+            #expect(item.customFontSize == nil)
+            #expect(item.effectiveFontSize == preset.fontSize)
+            for size in sizes {
+                item.customFontSize = size
+                #expect(item.effectiveFontSize == size)
+                let attributes = AnnotationRenderer.textAttributes(for: item)
+                #expect((attributes[.font] as? NSFont)?.pointSize == size)
+                #expect((attributes[.paragraphStyle] as? NSParagraphStyle)?.lineSpacing == size * 0.14)
+            }
+            item.customFontSize = nil
+            #expect(item.effectiveFontSize == preset.fontSize)
+        }
+    }
+
+    @Test("Extreme text sizes match full-frame ink after layout and resizing", arguments: [1, 2])
+    func numericFontSizePixels(scale: Int) throws {
+        let crop = CGRect(x: 20, y: 16, width: 240, height: 220)
+        let inner = crop.insetBy(dx: 6, dy: 4)
+        let pixels = crop.applying(CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
+        let base = try makeCheckerboardImage(width: 300 * scale, height: 256 * scale, cellSize: 8,
+                                             colorA: (255, 255, 255), colorB: (255, 255, 255))
+        let full = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+        func ink(_ item: AnnotationItem) throws -> CGRect {
+            let renderer = AnnotationRenderer()
+            let reference = try renderer.render(baseImage: base, cropRectInImagePixels: full,
+                                                scaleFactor: CGFloat(scale), items: [item])
+            let output = try renderer.render(baseImage: base, cropRectInImagePixels: pixels,
+                                             scaleFactor: CGFloat(scale), items: [item])
+            let expected = try #require(reference.cropping(to: pixels))
+            let actual = try readRGBA8Pixels(from: output)
+            let expectedPixels = try readRGBA8Pixels(from: expected)
+            #expect(actual.elementsEqual(expectedPixels))
+            let rgba = try readRGBA8Pixels(from: reference)
+            var box = CGRect.null
+            for i in stride(from: 0, to: rgba.count, by: 4) where rgba[i + 1] < 255 {
+                box = box.union(CGRect(x: i / 4 % base.width, y: i / 4 / base.width, width: 1, height: 1))
+            }
+            #expect(!box.isNull)
+            #expect(pixels.contains(box))
+            #expect(box.maxX < pixels.maxX)
+            #expect(inner.contains(AnnotationGeometry.visualBounds(for: item)))
+            return box
+        }
+
+        var sizes: [CGRect] = []
+        for size: CGFloat in [12, 48] {
+            let item = AnnotationItem(tool: .text, customFontSize: size, startPoint: CGPoint(x: 300, y: 28),
+                                      text: "HH")
+            let minimum = max(48, size * 2)
+            let laidOut = AnnotationGeometry.clampedTextLayout(item, in: inner)
+            #expect(laidOut.startPoint.x == inner.maxX - minimum)
+            #expect(AnnotationGeometry.textWrapWidth(laidOut) == minimum)
+            sizes.append(try ink(laidOut))
+            var wide = laidOut
+            wide.startPoint.x = inner.minX
+            wide.text = "HHHH"
+            for handle in [SelectionHandle.left, .right] {
+                let resized = AnnotationGeometry.clampedTextResize(
+                    wide, handle: handle, delta: CGSize(width: handle == .left ? 500 : -500, height: 0), in: inner
+                )
+                #expect(AnnotationGeometry.textWrapWidth(resized) == minimum)
+                let box = try ink(resized)
+                if size == 48 { #expect(box.height > sizes[1].height) }
+            }
+        }
+        #expect(sizes[1].width > 3 * sizes[0].width)
+        #expect(sizes[1].height > 3 * sizes[0].height)
+    }
+
+    @Test("Text wrap boundary respects minimum width per preset and wraps strictly within clamped right edge")
+    func textWrapBoundsAndMinimumWidth() throws {
+        for preset in AnnotationSizePreset.allCases {
+            let expectedMin = max(48, preset.fontSize * 2)
+            let item = AnnotationItem(
+                tool: .text,
+                color: .red,
+                sizePreset: preset,
+                startPoint: CGPoint(x: 100, y: 100),
+                endPoint: CGPoint(x: 360, y: 100),
+                text: "SnapCat 文本换行边界测试内容用于验证右侧不溢出"
+            )
+            let fromLeft = AnnotationGeometry.resized(item, handle: .left, delta: CGSize(width: 500, height: 0))
+            #expect(fromLeft.endPoint.x - fromLeft.startPoint.x == expectedMin)
+            #expect(fromLeft.endPoint.x == 360)
+
+            let fromRight = AnnotationGeometry.resized(item, handle: .right, delta: CGSize(width: -500, height: 0))
+            #expect(fromRight.endPoint.x - fromRight.startPoint.x == expectedMin)
+            #expect(fromRight.startPoint.x == 100)
+
+            for vertical in [SelectionHandle.top, .bottom, .topLeft, .topRight, .bottomLeft, .bottomRight] {
+                #expect(AnnotationGeometry.resized(item, handle: vertical, delta: CGSize(width: 30, height: 30)) == item)
+            }
+        }
+
+        // Simulate a short label moved near the right edge of a crop (x = 700, inner.maxX = 794)
+        // whose wrap width is clamped to 94pt and extended with long text.
+        let wide = AnnotationItem(
+            tool: .text,
+            color: .red,
+            sizePreset: .medium,
+            startPoint: CGPoint(x: 700, y: 120),
+            endPoint: CGPoint(x: 1344, y: 120),
+            text: "OK 续打一段很长的中文和English测试文本验证自动换行"
+        )
+        let clamped = AnnotationGeometry.clampedTextLayout(
+            wide, in: CGRect(x: 6, y: 4, width: 788, height: 392)
+        )
+        #expect(clamped.endPoint.x == 794)
+        let wideBounds = AnnotationGeometry.visualBounds(for: wide)
+        let clampedBounds = AnnotationGeometry.visualBounds(for: clamped)
+        #expect(clampedBounds.maxX <= 795)
+        #expect(clampedBounds.height > wideBounds.height)
+
+        // Render inside an 800x400 crop at 1x to confirm right-edge margin remains unclipped.
+        let base = try makeCheckerboardImage(width: 820, height: 420, cellSize: 8, colorA: (255, 255, 255), colorB: (255, 255, 255))
+        let rendered = try AnnotationRenderer().render(
+            baseImage: base,
+            cropRectInImagePixels: CGRect(x: 0, y: 0, width: 800, height: 400),
+            scaleFactor: 1.0,
+            items: [clamped]
+        )
+        let basePixels = try readRGBA8Pixels(from: try #require(base.cropping(to: CGRect(x: 0, y: 0, width: 800, height: 400))))
+        let outPixels = try readRGBA8Pixels(from: rendered)
+        #expect(countChangedPixels(before: basePixels, after: outPixels, width: 800, inRect: CGRect(x: 700, y: 120, width: 94, height: Int(ceil(clampedBounds.height)))) > 100)
+        #expect(countChangedPixels(before: basePixels, after: outPixels, width: 800, inRect: CGRect(x: 796, y: 120, width: 4, height: Int(ceil(clampedBounds.height)))) == 0)
+    }
+
+    @Test("Text layout and both grips keep the editor and export within the available width")
+    func clampedTextLayoutAndResize() {
+        let selection = CGRect(x: 100, y: 100, width: 700, height: 400)
+        let normal = selection.insetBy(dx: 6, dy: 4)
+        let narrow = CGRect(x: 764, y: normal.minY, width: 30, height: normal.height)
+        func check(_ item: AnnotationItem, in inner: CGRect) {
+            let width = item.endPoint.x - item.startPoint.x
+            #expect(inner.minX <= item.startPoint.x)
+            #expect(width >= min(inner.width, max(48, item.sizePreset.fontSize * 2)))
+            #expect(item.endPoint.x <= inner.maxX)
+            #expect(AnnotationGeometry.textWrapWidth(item) == width)
+            let containerWidth = AnnotationRenderer.withTextLayout(for: item) { layout, _ in
+                layout.textContainers.first?.containerSize.width
+            }
+            #expect(containerWidth == width)
+            #expect(AnnotationGeometry.clampedTextLayout(item, in: inner) == item)
+        }
+        for preset in AnnotationSizePreset.allCases {
+            for x: CGFloat in [700, 746, 770, 794, 850] {
+                let item = AnnotationItem(
+                    tool: .text, sizePreset: preset, startPoint: CGPoint(x: x, y: 600),
+                    endPoint: CGPoint(x: x + 644, y: 600), text: "OK 续打自动换行"
+                )
+                for inner in [normal, narrow] {
+                    let draft = AnnotationGeometry.clampedTextLayout(item, in: inner)
+                    check(draft, in: inner)
+                    let minimum = max(48, preset.fontSize * 2)
+                    #expect(draft.startPoint.x == (inner == narrow ? 764 : min(x, 794 - minimum)))
+                    #expect(draft.endPoint.x == 794)
+                    #expect(draft.startPoint.y == inner.maxY - preset.fontSize * 1.5)
+                    for handle in [SelectionHandle.left, .right] {
+                        for dx: CGFloat in [-900, -12, 0, 12, 900] {
+                            let resized = AnnotationGeometry.clampedTextResize(
+                                item, handle: handle, delta: CGSize(width: dx, height: 0), in: inner
+                            )
+                            check(resized, in: inner)
+                            if inner == narrow { #expect(resized == draft) }
+                            if handle == .left { #expect(resized.endPoint.x == draft.endPoint.x) }
+                            if handle == .right { #expect(resized.startPoint.x == draft.startPoint.x) }
+                        }
+                    }
+                }
+            }
+        }
+        let new = AnnotationItem(tool: .text, startPoint: .zero, endPoint: .zero)
+        let draft = AnnotationGeometry.clampedTextLayout(new, in: normal)
+        #expect(draft.startPoint == normal.origin)
+        #expect(draft.endPoint.x == normal.maxX)
+        #expect(AnnotationGeometry.textWrapWidth(new) == 48)
+    }
+
+    @Test("Arrow endpoint ignores sub-point degenerate targets and moves cleanly across opposite side")
+    func arrowEndpointDegenerateBoundary() {
+        let arrow = AnnotationItem(
+            tool: .arrow,
+            startPoint: CGPoint(x: 100, y: 100),
+            endPoint: CGPoint(x: 200, y: 100)
+        )
+        #expect(AnnotationGeometry.movedArrowEndpoint(arrow, isStart: true, to: CGPoint(x: 199.5, y: 100)) == arrow)
+        #expect(AnnotationGeometry.movedArrowEndpoint(arrow, isStart: false, to: CGPoint(x: 100.4, y: 100.4)) == arrow)
+        let flipped = AnnotationGeometry.movedArrowEndpoint(arrow, isStart: true, to: CGPoint(x: 202, y: 100))
+        #expect(flipped.startPoint == CGPoint(x: 202, y: 100))
+        #expect(flipped.endPoint == CGPoint(x: 200, y: 100))
     }
 }

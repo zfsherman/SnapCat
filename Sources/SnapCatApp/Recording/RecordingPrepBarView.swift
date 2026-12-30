@@ -26,13 +26,24 @@ final class RecordingPrepDraft {
     }
 }
 
+enum PrepMotion: CaseIterable {
+    case mode, audio, picker
+
+    func animation(reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        return .spring(response: self == .picker ? 0.26 : 0.24, dampingFraction: self == .audio ? 0.82 : 1)
+    }
+}
+
 struct RecordingPrepBarView: View {
     @Bindable var draft: RecordingPrepDraft
     let screenWidth: CGFloat
+    let regions: PrepBarRegions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: RecordingPrepDraft.Repair?
 
     private var microphone: Bool { draft.settings.defaultCaptureMicrophone }
-    private var compact: Bool { screenWidth < (microphone ? 978 : 812) }
+    var compact: Bool { screenWidth < 978 }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -46,23 +57,39 @@ struct RecordingPrepBarView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 8)
                 .background(RecordingBarSurface())
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("prepBar")) } action: {
+                    regions.error = $0
+                }
+                .onDisappear { regions.error = .zero }
             }
-            HStack(spacing: compact ? 3 : 6) {
+            HStack(spacing: compact ? 3 : (screenWidth < 1008 ? 4 : 6)) {
                 Group {
-                    RecordingModeControl(draft: draft)
-                        .frame(width: compact ? 104 : 136, height: 34)
-                        .focused($focus, equals: .selection)
+                    RecordingModeControl(selection: draft.mode, compact: compact) { mode in
+                        draft.flow?.selectMode(mode)
+                    }
+                    .focused($focus, equals: .selection)
+                    .overlay {
+                        if focus == .selection {
+                            Capsule().stroke(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     RecordingBarDivider()
                     audioToggle("系统音频", symbol: "speaker.wave.2", off: "speaker.slash",
                                 isOn: $draft.settings.defaultCaptureSystemAudio)
-                    HStack(spacing: 7) {
+                    HStack(spacing: 0) {
                         audioToggle("麦克风", symbol: "mic", off: "mic.slash",
                                     isOn: $draft.settings.defaultCaptureMicrophone)
                             .focused($focus, equals: .microphone)
-                        if microphone {
-                            RecordingMicrophonePicker(draft: draft)
-                                .frame(width: 160, height: 26)
-                        }
+                        RecordingMicrophonePicker(draft: draft)
+                            .frame(width: 160, height: 26)
+                            .padding(.leading, 7)
+                            .modifier(MicrophoneSlot(width: microphone ? 167 : 0))
+                            .animation(PrepMotion.picker.animation(reduceMotion: reduceMotion),
+                                       value: microphone)
+                            .allowsHitTesting(microphone)
+                            .disabled(!microphone)
+                            .accessibilityHidden(!microphone)
                     }
                     RecordingBarDivider()
                     directoryButton
@@ -89,8 +116,13 @@ struct RecordingPrepBarView: View {
             .padding(.horizontal, 8)
             .frame(height: 50)
             .background(RecordingBarSurface())
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("prepBar")) } action: {
+                regions.capsule = $0
+            }
             .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .coordinateSpace(name: "prepBar")
         .foregroundStyle(SnapCatTokens.primaryInk)
         .font(.system(size: 13, weight: .medium))
         .lineLimit(1)
@@ -108,6 +140,7 @@ struct RecordingPrepBarView: View {
             }
         }
         .toggleStyle(RecordingSwitchStyle())
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, compact ? 0 : 9)
         .accessibilityLabel(title)
         .help(title)
@@ -132,64 +165,118 @@ struct RecordingPrepBarView: View {
     }
 }
 
-private struct RecordingSwitchStyle: ToggleStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+// Interpolate layout itself so siblings, backdrop and hit regions share each frame.
+private struct MicrophoneSlot: ViewModifier, Animatable {
+    nonisolated var width: CGFloat
+    nonisolated var animatableData: CGFloat {
+        get { width }
+        set { width = min(167, max(0, newValue)) }
+    }
 
+    func body(content: Content) -> some View {
+        content.frame(width: width, alignment: .leading)
+            .clipped()
+            .contentShape(Rectangle())
+            .opacity(width / 167)
+    }
+}
+
+private struct RecordingSwitchStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
-            HStack(spacing: 10) {
-                configuration.label
-                Capsule()
-                    .fill(configuration.isOn ? SnapCatTokens.accentPrimary : SnapCatTokens.toggleOffFill)
-                    .overlay {
-                        if !configuration.isOn {
-                            Capsule().strokeBorder(SnapCatTokens.toggleOffStroke, lineWidth: 1.5)
-                        }
-                    }
-                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                        Circle().fill(.white).frame(width: 15, height: 15).padding(.horizontal, 3)
-                            .shadow(color: .black.opacity(0.15), radius: 1, y: 0.5)
-                    }
-                    .frame(width: 34, height: 21)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: configuration.isOn)
-            }
-            .frame(height: 34).contentShape(Rectangle())
+            configuration.label
         }
+        .buttonStyle(RecordingSwitchButton(isOn: configuration.isOn))
         .accessibilityValue(configuration.isOn ? "已开启" : "已关闭")
         .accessibilityAddTraits(.isToggle)
     }
 }
 
-/// An action (including clicking the selected segment) re-arms window recognition.
-private struct RecordingModeControl: NSViewRepresentable {
-    let draft: RecordingPrepDraft
+private struct RecordingSwitchButton: ButtonStyle {
+    let isOn: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let thumb = SwitchThumb(isOn: isOn, pressed: configuration.isPressed, reduceMotion: reduceMotion)
+        HStack(spacing: 10) {
+            configuration.label
+            Capsule()
+                .fill(isOn ? SnapCatTokens.accentPrimary : SnapCatTokens.toggleOffFill)
+                .overlay {
+                    Capsule().strokeBorder(isOn ? .clear : SnapCatTokens.toggleOffStroke, lineWidth: 1.5)
+                }
+                .frame(width: 34, height: 21)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(.white)
+                        .modifier(RecordingThumb(width: thumb.width, x: thumb.x))
+                        .shadow(color: .black.opacity(0.15), radius: 1, y: 0.5)
+                }
+                .animation(PrepMotion.audio.animation(reduceMotion: reduceMotion), value: thumb)
+        }
+        .frame(height: 34).contentShape(Rectangle())
+    }
+}
+
+// Bound even the overshoot of the underdamped switch spring.
+private struct RecordingThumb: ViewModifier, Animatable {
+    nonisolated var width: CGFloat
+    nonisolated var x: CGFloat
+    nonisolated var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { .init(width, x) }
+        set {
+            width = min(18, max(15, newValue.first))
+            x = min(31 - width, max(3, newValue.second))
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content.frame(width: width, height: 15).offset(x: x)
+    }
+}
+
+struct RecordingModeControl: View {
+    let selection: RecordingPrepMode
+    let compact: Bool
+    let selectMode: (RecordingPrepMode) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
 
-    func makeCoordinator() -> Coordinator { Coordinator(draft) }
+    var segmentWidth: CGFloat { compact ? 49 : 65 }
+    var offset: CGFloat { selection == .region ? 0 : segmentWidth }
 
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(
-            labels: ["选区", "全屏"], trackingMode: .selectOne,
-            target: context.coordinator, action: #selector(Coordinator.changeMode(_:))
-        )
-        control.segmentDistribution = .fillEqually
-        control.segmentStyle = .rounded
-        control.controlSize = .large
-        control.setAccessibilityLabel("录制范围")
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        control.selectedSegment = draft.mode == .region ? 0 : 1
-        control.isEnabled = enabled
-    }
-
-    @MainActor final class Coordinator: NSObject {
-        let draft: RecordingPrepDraft
-        init(_ draft: RecordingPrepDraft) { self.draft = draft }
-        @objc func changeMode(_ control: NSSegmentedControl) {
-            draft.flow?.selectMode(control.selectedSegment == 1 ? .fullScreen : .region)
+    var body: some View {
+        HStack(spacing: 0) {
+            segment("选区", mode: .region)
+            segment("全屏", mode: .fullScreen)
         }
+        .background(alignment: .leading) {
+            Capsule().fill(SnapCatTokens.surface)
+                .frame(width: segmentWidth, height: 28)
+                .shadow(color: .black.opacity(0.15), radius: 1, y: 1)
+                .offset(x: offset)
+                .animation(PrepMotion.mode.animation(reduceMotion: reduceMotion), value: selection)
+        }
+        .padding(3)
+        .background(SnapCatTokens.segmentTrack, in: Capsule())
+        .opacity(enabled ? 1 : 0.5)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("录制范围")
+    }
+
+    /// An action (including clicking the selected segment) re-arms window recognition.
+    func activate(_ mode: RecordingPrepMode) {
+        selectMode(mode)
+    }
+
+    private func segment(_ title: String, mode: RecordingPrepMode) -> some View {
+        Button { activate(mode) } label: {
+            Text(title)
+                .foregroundStyle(selection == mode ? SnapCatTokens.primaryInk : SnapCatTokens.secondaryInk)
+                .frame(width: segmentWidth, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selection == mode ? .isSelected : [])
     }
 }
 
@@ -225,6 +312,7 @@ private struct RecordingMicrophonePicker: NSViewRepresentable {
         }
         popup.toolTip = popup.titleOfSelectedItem
         popup.isEnabled = enabled
+        popup.setAccessibilityElement(draft.settings.defaultCaptureMicrophone)
     }
 
     @MainActor final class Coordinator: NSObject {

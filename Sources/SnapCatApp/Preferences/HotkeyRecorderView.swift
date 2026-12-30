@@ -8,6 +8,7 @@ import SwiftUI
 /// so monitors are always scoped to the popover window and cleanly torn down on
 /// close, tab switch, back navigation, or window deactivation.
 public struct HotkeyRecorderView: View {
+    @Environment(\.popoverAppearance) private var palette
     public let title: String
     public let symbolName: String
     public let symbolColor: Color
@@ -17,7 +18,6 @@ public struct HotkeyRecorderView: View {
     public let onRecordingChanged: (Bool) -> Void
     public let onHoverOrFocusChanged: (Bool) -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPressed = false
     @State private var isHovered = false
     @FocusState private var isFocused: Bool
@@ -74,14 +74,7 @@ public struct HotkeyRecorderView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, minHeight: 156, maxHeight: 156)
-        .background(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .fill(SnapCatTokens.groupSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.group, style: .continuous)
-                .strokeBorder(SnapCatTokens.hairline, lineWidth: 1)
-        )
+        .background(PopoverGroupSurface())
         .onHover { hovering in
             isHovered = hovering
             onHoverOrFocusChanged(hovering || isFocused || isRecording)
@@ -102,7 +95,7 @@ public struct HotkeyRecorderView: View {
                 ForEach(Array(binding.keycapSymbols.enumerated()), id: \.offset) { _, symbol in
                     SculptedLargeKeycap(
                         symbol: symbol,
-                        isPressed: isPressed && !reduceMotion,
+                        isPressed: isPressed && !palette.reduceMotion,
                         isActive: isRecording
                     )
                 }
@@ -196,44 +189,18 @@ private struct SculptedLargeKeycap: View {
     let isPressed: Bool
     let isActive: Bool
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.popoverAppearance) private var palette
 
     var body: some View {
-        let lipHeight: CGFloat = isPressed ? 1 : 3
-        let yShift: CGFloat = isPressed ? 2 : 0
-
-        ZStack {
-            // 3pt bottom sculpted lip (shortens to 1pt when pressed)
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.keycap, style: .continuous)
-                .fill(SnapCatTokens.keycapLip)
-                .frame(width: keyWidth, height: 43)
-                .offset(y: 0)
-
-            // Raised keycap face
-            RoundedRectangle(cornerRadius: SnapCatTokens.Radius.keycap, style: .continuous)
-                .fill(isActive ? SnapCatTokens.toolSelectedSurface : SnapCatTokens.keycapTop)
-                .frame(width: keyWidth, height: 43 - lipHeight)
-                .overlay(
-                    RoundedRectangle(cornerRadius: SnapCatTokens.Radius.keycap, style: .continuous)
-                        .strokeBorder(
-                            isActive ? SnapCatTokens.accentPrimary.opacity(0.45) : SnapCatTokens.controlBorder,
-                            lineWidth: 1
-                        )
-                )
-                .offset(y: -lipHeight / 2 + yShift / 2)
-
-            Text(symbol)
-                .font(.system(size: fontSize, weight: .semibold))
-                .foregroundStyle(isActive ? SnapCatTokens.toolSelectedInk : SnapCatTokens.primaryInk)
-                .offset(y: -lipHeight / 2 + yShift / 2)
-        }
-        .frame(width: keyWidth, height: 43)
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06),
-            radius: isPressed ? 1 : 3,
-            x: 0,
-            y: isPressed ? 1 : 2
-        )
+        Text(symbol)
+            .font(.system(size: fontSize, weight: .semibold))
+            .foregroundStyle(palette.keyInk)
+            .frame(width: keyWidth, height: 40)
+            .background(PopoverControlSurface(radius: SnapCatTokens.Radius.keycap,
+                                              lip: isPressed ? 1 : 3, key: true, active: isActive))
+            .offset(y: isPressed ? 2 : 0)
+            .frame(height: 43, alignment: .top)
+            .animation(palette.reduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
     }
 
     private var keyWidth: CGFloat {
