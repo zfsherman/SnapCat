@@ -124,11 +124,11 @@ public final class StatusBarController: NSObject {
         installMonitors()
     }
 
-    public func closePopover() {
+    public func closePopover(animated: Bool = true) {
         cancelHotkeyRecording()
         removeMonitors()
-        guard let panel, panel.isVisible, !isClosing, let canvasView else { return }
-        presentation.close(panel: panel, canvas: canvasView) { [weak self] in
+        guard let panel, panel.isVisible, !isClosing || !animated, let canvasView else { return }
+        presentation.close(panel: panel, canvas: canvasView, animated: animated) { [weak self] in
             self?.permissionTracker?.setPopoverVisible(false)
         }
     }
@@ -606,15 +606,35 @@ final class PopoverPresentation {
         animate(panel: panel, canvas: canvas, closing: false, onFrame: onFrame, onHidden: {})
     }
 
-    func close(panel: NSPanel, canvas: PopoverCanvasView, onHidden: @escaping () -> Void) {
+    func close(panel: NSPanel, canvas: PopoverCanvasView, animated: Bool = true, onHidden: @escaping () -> Void) {
         panel.ignoresMouseEvents = true
+        guard animated else {
+            cancelAnimation()
+            finishClosing(panel: panel, canvas: canvas, onHidden: onHidden)
+            return
+        }
         animate(panel: panel, canvas: canvas, closing: true, onFrame: {}, onHidden: onHidden)
+    }
+
+    private func cancelAnimation() {
+        presentationGeneration &+= 1
+        link?.invalidate()
+        link = nil
+        render = nil
+    }
+
+    private func finishClosing(panel: NSPanel, canvas: PopoverCanvasView, onHidden: () -> Void) {
+        panel.orderOut(nil)
+        canvas.apply(.identity)
+        panel.alphaValue = 1
+        panel.ignoresMouseEvents = false
+        isClosing = false
+        onHidden()
     }
 
     private func animate(panel: NSPanel, canvas: PopoverCanvasView, closing: Bool,
                          onFrame: @escaping () -> Void, onHidden: @escaping () -> Void) {
-        link?.invalidate()
-        presentationGeneration &+= 1
+        cancelAnimation()
         let generation = presentationGeneration
         isClosing = closing
         let start = panel.isVisible ? canvas.pose : .initial
@@ -637,15 +657,11 @@ final class PopoverPresentation {
             self.link = nil
             self.render = nil
             if closing {
-                panel.orderOut(nil)
-                canvas.apply(.identity)
-                panel.alphaValue = 1
-                panel.ignoresMouseEvents = false
-                self.isClosing = false
-                onHidden()
+                self.finishClosing(panel: panel, canvas: canvas, onHidden: onHidden)
             }
         }
         render?(began)
+        guard generation == presentationGeneration else { return }
         guard let screen = panel.screen ?? NSScreen.main else {
             render?(.infinity)
             return

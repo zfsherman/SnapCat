@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import Testing
 @testable import SnapCatCore
+@testable import SnapCatApp
 
 @Suite("AnnotationEngineTests")
 struct AnnotationEngineTests {
@@ -1395,5 +1396,318 @@ extension AnnotationEngineTests {
         let flipped = AnnotationGeometry.movedArrowEndpoint(arrow, isStart: true, to: CGPoint(x: 202, y: 100))
         #expect(flipped.startPoint == CGPoint(x: 202, y: 100))
         #expect(flipped.endPoint == CGPoint(x: 200, y: 100))
+    }
+}
+
+@Suite("Menu bar screenshot selection")
+struct MenuBarSelectionTests {
+    private let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    private let loupe = CGSize(width: 154, height: 172)
+    private let badge = CGSize(width: 100, height: 26)
+
+    @Test("Menu bar detection is opt-in and preserves front-to-back order", arguments: [24, 33])
+    func menuBarCandidates(height: Int) {
+        func window(_ id: Int, layer: Int = 24, width: Int = 1440, height: Int,
+                    pid: Int = 42, alpha: Double = 1, visible: Bool = true) -> [String: Any] {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            return [
+                kCGWindowNumber as String: id, kCGWindowLayer as String: layer,
+                kCGWindowOwnerPID as String: pid, kCGWindowAlpha as String: alpha,
+                kCGWindowIsOnscreen as String: visible, kCGWindowBounds as String: bounds.dictionaryRepresentation
+            ]
+        }
+        let windows = [
+            window(1, height: height, alpha: 0), window(2, height: height, visible: false),
+            window(3, width: 99, height: height), window(4, height: 15), window(5, height: 65),
+            window(6, height: height, pid: 99), window(7, layer: 25, height: height),
+            window(8, height: height), window(9, layer: 0, height: 900), window(10, layer: 0, height: 31)
+        ]
+        func parse(_ enabled: Bool) -> [WindowCandidate] {
+            ScreenSnapshotService.parseWindowCandidates(
+                from: windows, primaryDisplayHeight: display.height, excludingPID: 99, includeMenuBar: enabled
+            )
+        }
+        #expect(parse(false).map(\.windowID) == [9])
+        let candidates = parse(true)
+        #expect(candidates.map(\.windowID) == [8, 9])
+        let top = SelectionGeometry.topmostWindow(at: CGPoint(x: 300, y: 890), in: candidates)
+        #expect(top?.windowID == 8)
+        #expect(top?.frame == CGRect(x: 0, y: 900 - height, width: 1440, height: height))
+    }
+
+    @MainActor
+    @Test("Free drags stay continuous when the readout appears and moves")
+    func freeDragLoupeContinuity() throws {
+        // Exercise track's actual obstacle list without a window or posting system events.
+        let image = try #require(CGContext(
+            data: nil, width: Int(display.width), height: Int(display.height), bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        )?.makeImage())
+        let snapshot = DisplaySnapshot(displayID: 0, frame: display, scaleFactor: 1, image: image)
+        let canvas = ScreenshotCanvasView(snapshot: snapshot, candidates: [])
+        let lens = try #require(canvas.subviews.compactMap { $0 as? MagnifierLoupeView }.first)
+        let paths: [(Int, Int, Int, Int)] = [
+            (400, 400, 600, 600), (400, 400, 700, 580), (900, 300, 700, 500),
+            (900, 300, 600, 480), (900, 400, 600, 100), (400, 400, 700, 100),
+            (400, 400, 700, 220), (900, 400, 600, 220),
+            (100, 0, 500, 33), (100, 0, 140, 24), (100, 0, 140, 33), (100, 0, 140, 38)
+        ]
+        for (x, y, endX, endY) in paths {
+            canvas.clearSelection()
+            let start = CGPoint(x: x, y: y)
+            let steps = abs(endX - x)
+            var previous: CGFloat?
+            var largestJump: CGFloat = 0
+            var largestDeviation: CGFloat = 0
+            var overlaps = 0
+            for i in 0...steps {
+                let point = CGPoint(x: x + (endX - x) * i / steps, y: y + (endY - y) * i / steps)
+                let event = try #require(NSEvent.mouseEvent(
+                    with: i == 0 ? .leftMouseDown : .leftMouseDragged, location: canvas.convert(point, to: nil),
+                    modifierFlags: [], timestamp: Double(i), windowNumber: 0, context: nil,
+                    eventNumber: i, clickCount: 1, pressure: 1
+                ))
+                if i == 0 { canvas.mouseDown(with: event) } else { canvas.mouseDragged(with: event) }
+                let frame = lens.frame
+                largestJump = max(largestJump, abs(frame.minY - (previous ?? frame.minY)))
+                largestDeviation = max(largestDeviation, abs(frame.minY - max(78, point.y - 138)))
+                previous = frame.minY
+                #expect(!lens.isHidden && display.contains(frame))
+                if y == 0 {
+                    let rect = SelectionGeometry.normalizedRect(from: start, to: point, clampedTo: display)
+                    let readout = SelectionGeometry.readoutBadgeFrame(
+                        for: rect, badgeSize: badge, displayBounds: display, obstacles: []
+                    )
+                    if frame.minY < 38 || (!rect.isEmpty && frame.intersects(readout)) { overlaps += 1 }
+                }
+            }
+            #expect(largestJump <= 4, "Drag \(start) to (\(endX), \(endY))")
+            #expect(overlaps == 0, "Top drag to (\(endX), \(endY))")
+            #expect(largestDeviation == 0, "Drag \(start) to (\(endX), \(endY))")
+        }
+    }
+
+    @Test("Narrow full-height selections clear real toolbar and popover placements")
+    func narrowReadoutGrid() {
+        var collisions = 0
+        var firstFailure: String?
+        for width: CGFloat in [60, 8, 34, 99, 100, 119, 120, 121, 300] {
+            for x: CGFloat in [600, 0, 10, 109, 720, display.width - width - 10, display.width - width] {
+                for y: CGFloat in [0, 1, 10, 24, 33, 36, 37, 38] {
+                    for bottom: CGFloat in [900, 899, 890, 865, 864, 840] {
+                        let rect = CGRect(x: x, y: y, width: width, height: bottom - y)
+                        for popWidth: CGFloat in [0, 94, 324, 338] {
+                            let placement = SelectionGeometry.toolbarPlacement(
+                                selectionRect: rect, toolbarSize: CGSize(width: 549, height: 46),
+                                popoverSize: popWidth == 0 ? nil : CGSize(width: popWidth, height: 36),
+                                displayBounds: display
+                            )
+                            let obstacles = [placement.toolbarFrame, placement.popoverFrame].compactMap { $0 }
+                            let frame = SelectionGeometry.readoutBadgeFrame(
+                                for: rect, badgeSize: badge, displayBounds: display, obstacles: obstacles
+                            )
+                            if !display.contains(frame) || frame.size != badge || obstacles.contains(where: frame.intersects) {
+                                collisions += 1
+                                if firstFailure == nil { firstFailure = "\(rect), badge \(frame), obstacles \(obstacles)" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(collisions == 0, "First failure: \(firstFailure ?? "none")")
+    }
+
+    @Test("Readout can use a tight gap between obstacles when all preferred positions are blocked")
+    func constrainedReadout() {
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let obstacles = [
+            CGRect(x: 0, y: 0, width: 300, height: 100), CGRect(x: 0, y: 128, width: 300, height: 172),
+            CGRect(x: 0, y: 100, width: 97, height: 28), CGRect(x: 201, y: 100, width: 99, height: 28)
+        ]
+        let frame = SelectionGeometry.readoutBadgeFrame(
+            for: CGRect(x: 10, y: 0, width: 40, height: 300), badgeSize: badge,
+            displayBounds: bounds, obstacles: obstacles
+        )
+        #expect(bounds.contains(frame) && frame.size == badge)
+        #expect(!obstacles.contains { $0.intersects(frame) })
+    }
+
+    @Test("The loupe clears top readouts and joins the normal vertical offset continuously")
+    func loupePlacement() {
+        func origin(_ x: CGFloat, _ y: CGFloat, avoiding obstacles: [CGRect] = []) -> CGPoint {
+            SelectionGeometry.magnifierOrigin(
+                for: CGPoint(x: x, y: y), loupeSize: loupe, displaySize: display.size, obstacles: obstacles
+            )
+        }
+        #expect(origin(0, 0) == CGPoint(x: 20, y: 78))
+        #expect(origin(720, 33) == CGPoint(x: 740, y: 78))
+        #expect(origin(1440, 44) == CGPoint(x: 1266, y: 78))
+        #expect(origin(581, 638) == CGPoint(x: 601, y: 500))
+        var previous = origin(100, 0).y
+        for y in 0...700 {
+            let current = origin(100, CGFloat(y)).y
+            #expect(abs(current - previous) <= 1)
+            #expect(current == max(78, CGFloat(y) - 138))
+            previous = current
+        }
+        let lowBar = CGRect(x: 700, y: 235, width: 400, height: 46)
+        let shifted = CGRect(origin: origin(720, 47, avoiding: [lowBar]), size: loupe)
+        #expect(shifted.minY >= 59)
+        #expect(!shifted.intersects(lowBar))
+        #expect(origin(100, 500).y == 362)
+        #expect(origin(100, 900).y == 718)
+        let obstruction = CGRect(x: 700, y: 210, width: 400, height: 46)
+        let frame = CGRect(origin: origin(720, 33, avoiding: [obstruction]), size: loupe)
+        #expect(frame.minY >= 45)
+        #expect(!frame.intersects(obstruction))
+        #expect(display.contains(frame))
+    }
+
+    @Test("Readout stays outside a top selection and clears toolbar and popover")
+    func readoutPlacement() {
+        let selection = CGRect(x: 600, y: 0, width: 300, height: 33)
+        func place(_ rect: CGRect, avoiding obstacles: [CGRect] = []) -> CGRect {
+            SelectionGeometry.readoutBadgeFrame(
+                for: rect, badgeSize: badge, displayBounds: display, obstacles: obstacles
+            )
+        }
+        #expect(place(selection).origin == CGPoint(x: 600, y: 43))
+        #expect(place(selection.offsetBy(dx: 0, dy: 37)).origin == CGPoint(x: 600, y: 0))
+        #expect(place(display).origin == CGPoint(x: 10, y: 10))
+        let toolbar = CGRect(x: 351, y: 45, width: 549, height: 46)
+        let fullWidth = CGRect(x: 10, y: 45, width: 1420, height: 46)
+        let popover = CGRect(x: 550, y: 101, width: 324, height: 36)
+        let leftDocked = CGRect(x: 10, y: 45, width: 890, height: 46)
+        for obstacles in [[toolbar], [leftDocked], [fullWidth, popover]] {
+            let frame = place(selection, avoiding: obstacles)
+            #expect(frame.minY >= selection.maxY + 10)
+            #expect(display.contains(frame))
+            #expect(!obstacles.contains { $0.intersects(frame) })
+        }
+    }
+
+    @Test("Top crops keep the readout near the crop and outside the toolbar")
+    func nearbyReadouts() {
+        for rect in [CGRect(x: 1200, y: 0, width: 34, height: 33),
+                     CGRect(x: 600, y: 0, width: 300, height: 33),
+                     CGRect(x: 0, y: 0, width: 1440, height: 33)] {
+            let bar = SelectionGeometry.toolbarPlacement(
+                selectionRect: rect, toolbarSize: CGSize(width: 549, height: 46), displayBounds: display
+            ).toolbarFrame
+            let frame = SelectionGeometry.readoutBadgeFrame(
+                for: rect, badgeSize: badge, displayBounds: display, obstacles: [bar]
+            )
+            #expect(display.contains(frame))
+            #expect(!frame.intersects(rect))
+            #expect(!frame.intersects(bar))
+            if rect.width == display.width {
+                #expect(frame.origin == CGPoint(x: 0, y: 43))
+            } else {
+                #expect(frame.minY == bar.maxY + 8)
+                #expect(abs(frame.midX - rect.midX) <= 100)
+            }
+        }
+        let window = CGRect(x: 100, y: 33, width: 1200, height: 700)
+        let inside = SelectionGeometry.readoutBadgeFrame(
+            for: window, badgeSize: badge, displayBounds: display, obstacles: []
+        )
+        #expect(inside.origin == CGPoint(x: 110, y: 43))
+        #expect(window.contains(inside))
+    }
+
+    @MainActor
+    @Test("Secondary display top row activates and snaps to its negative-coordinate menu bar")
+    func secondaryTopRow() {
+        let secondary = CGRect(x: -1440, y: 120, width: 1440, height: 900)
+        let mouse = CGPoint(x: -800, y: secondary.maxY)
+        #expect(CaptureOverlayWindowController.activeDisplayIndex(at: mouse, frames: [display, secondary]) == 1)
+        #expect(CaptureOverlayWindowController.activeDisplayIndex(
+            at: CGPoint(x: 0, y: 600), frames: [secondary, display]
+        ) == 1)
+        let menu = CGRect(x: -1440, y: -120, width: 1440, height: 33)
+        let candidates = ScreenSnapshotService.parseWindowCandidates(
+            from: [[kCGWindowNumber as String: 8, kCGWindowLayer as String: 24,
+                    kCGWindowOwnerPID as String: 42, kCGWindowBounds as String: menu.dictionaryRepresentation]],
+            primaryDisplayHeight: display.height, excludingPID: 99, includeMenuBar: true
+        )
+        let local = SelectionGeometry.displayLocalPoint(fromAppKitGlobalPoint: mouse, displayFrame: secondary)
+        #expect(local.y == 0)
+        let point = ScreenshotCanvasView.snapPoint(local, displayFrame: secondary)
+        let hit = SelectionGeometry.topmostWindow(at: point, in: candidates)
+        #expect(hit?.frame == CGRect(x: -1440, y: 987, width: 1440, height: 33))
+    }
+
+    @MainActor
+    @Test("Recording retains full resize targets, screenshot handles match every visible pixel")
+    func visibleHandles() {
+        let thin = CGRect(x: 0, y: 0, width: 400, height: 24)
+        let p = CGPoint(x: 200, y: 9)
+        #expect(SelectionHandle.hitTest(p, in: thin) == .top)
+        #expect(SelectionGeometry.hitTestHandle(CGPoint(x: 100, y: 4), in: thin) == .top)
+        #expect(ScreenshotCanvasView.cropHit(at: p, in: thin, flags: [], displayBounds: display) == nil)
+        for height in [24, 33] {
+            let rect = CGRect(x: 0, y: 0, width: 400, height: height)
+            let anchors = SelectionGeometry.visibleHandleAnchors(for: rect, in: display)
+            #expect(anchors.count == 8)
+            for (handle, center) in anchors {
+                if handle == .top { #expect(center.y == 3.5) }
+                for dx in -7...7 {
+                    for dy in -7...7 {
+                        let sample = CGPoint(x: center.x + CGFloat(dx) / 2, y: center.y + CGFloat(dy) / 2)
+                        let hit = ScreenshotCanvasView.cropHit(at: sample, in: rect, flags: [], displayBounds: display)
+                        #expect(hit == .resize(handle))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Top-edge selection controls stay on small screens")
+    func smallScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 600, height: 232)
+        let origin = SelectionGeometry.magnifierOrigin(
+            for: CGPoint(x: 599, y: 38), loupeSize: loupe, displaySize: screen.size, obstacles: []
+        )
+        #expect(origin.y >= 44)
+        #expect(screen.contains(CGRect(origin: origin, size: loupe)))
+        let selection = CGRect(x: 550, y: 0, width: 50, height: 24)
+        let toolbar = CGRect(x: 41, y: 36, width: 549, height: 46)
+        let frame = SelectionGeometry.readoutBadgeFrame(
+            for: selection, badgeSize: badge, displayBounds: screen, obstacles: [toolbar]
+        )
+        #expect(frame.minY == toolbar.maxY + 8)
+        #expect(screen.contains(frame))
+    }
+
+    @Test("Thin selections keep a 12 pt drag lane and generous exterior resize targets")
+    func thinHandles() {
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 24)
+        func hit(_ x: CGFloat, _ y: CGFloat, in box: CGRect) -> SelectionHandle? {
+            SelectionGeometry.hitTestHandle(CGPoint(x: x, y: y), in: box, compactInterior: true)
+        }
+        for y in 6...18 {
+            #expect(hit(200, CGFloat(y), in: rect) == nil)
+        }
+        #expect(hit(100, 3, in: rect) == nil)
+        #expect(hit(100, -4, in: rect) == .top)
+        #expect(hit(200, 33, in: rect) == .bottom)
+        #expect(hit(-8, 12, in: rect) == .left)
+        #expect(hit(399, 12, in: rect) == .right)
+        #expect(hit(401, 23, in: rect) == .bottomRight)
+        #expect(hit(3, 3, in: rect) == .topLeft)
+        #expect(hit(6, 100, in: CGRect(x: 0, y: 0, width: 24, height: 200)) == nil)
+        #expect(hit(22, 9, in: CGRect(x: 0, y: 0, width: 44, height: 44)) == .top)
+        #expect(hit(100, 4, in: display) == .top)
+    }
+
+    @MainActor
+    @Test("Option moves from inside a resize target without disabling exterior resizing")
+    func optionMove() {
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 24)
+        let p = CGPoint(x: 200, y: 2)
+        #expect(ScreenshotCanvasView.cropHit(at: p, in: rect, flags: []) == .resize(.top))
+        #expect(ScreenshotCanvasView.cropHit(at: p, in: rect, flags: .option) == .move)
+        #expect(ScreenshotCanvasView.cropHit(at: CGPoint(x: 200, y: -2), in: rect, flags: .option) == .resize(.top))
     }
 }

@@ -30,19 +30,9 @@ final class MagnifierLoupeView: NSView {
             imageWidth: image.width, imageHeight: image.height
         )
         sample = SelectionGeometry.sampleMagnifier(from: image, atImagePixelX: Int(pixel.x), y: Int(pixel.y))
-        let screen = snapshot.frame.size
-        let w = bounds.width, h = bounds.height
-        let right = point.x + 20
-        let left = point.x - 20 - w
-        let x = right + w <= screen.width - 10 ? right : max(10, left)
-        let minY: CGFloat = 10, maxY = max(minY, screen.height - h - 10)
-        let ideal = min(max(minY, point.y - 138), maxY)
-        let candidates = [ideal, minY, maxY] + obstacles.flatMap { [$0.minY - 10 - h, $0.maxY + 10] }
-        let y = candidates.filter { y in
-            let frame = CGRect(x: x, y: y, width: w, height: h).insetBy(dx: -8, dy: -8)
-            return y >= minY && y <= maxY && !obstacles.contains { $0.intersects(frame) }
-        }.min { abs($0 - ideal) < abs($1 - ideal) } ?? ideal
-        setFrameOrigin(CGPoint(x: x, y: y))
+        setFrameOrigin(SelectionGeometry.magnifierOrigin(
+            for: point, loupeSize: bounds.size, displaySize: snapshot.frame.size, obstacles: obstacles
+        ))
         isHidden = false
         needsDisplay = true
     }

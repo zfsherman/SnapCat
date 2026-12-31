@@ -41,6 +41,54 @@ final class PopoverCanvasLayoutTests: XCTestCase {
         }
     }
 
+    func testImmediateCloseCancelsPendingAnimationAndResetsPanel() {
+        _ = NSApplication.shared
+        let layout = layout()
+        let panel = NSPanel(contentRect: layout.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        let canvas = PopoverCanvasView(frame: .zero, card: layout.card(for: CGSize(width: 368, height: 358)))
+        canvas.install(in: panel, layout: layout)
+        let presentation = PopoverPresentation()
+        presentation.close(panel: panel, canvas: canvas) {}
+        let previous = presentation.presentationGeneration
+        var hiddenCount = 0
+        presentation.close(panel: panel, canvas: canvas, animated: false) {
+            hiddenCount += 1
+            XCTAssertFalse(presentation.isClosing)
+            XCTAssertEqual(canvas.pose, .identity)
+            XCTAssertEqual(panel.alphaValue, 1)
+            XCTAssertFalse(panel.ignoresMouseEvents)
+        }
+        XCTAssertGreaterThan(presentation.presentationGeneration, previous)
+        XCTAssertEqual(hiddenCount, 1)
+    }
+
+    func testVisiblePopoverClosesSynchronouslyAndReopens() async throws {
+        _ = NSApplication.shared
+        let layout = layout(anchor: -2000)
+        let panel = NSPanel(contentRect: layout.frame, styleMask: .borderless, backing: .buffered, defer: true)
+        let canvas = PopoverCanvasView(frame: .zero, card: layout.card(for: CGSize(width: 368, height: 358)))
+        canvas.install(in: panel, layout: layout)
+        panel.setFrameOrigin(CGPoint(x: -100000, y: -100000))
+        let presentation = PopoverPresentation()
+        defer { presentation.close(panel: panel, canvas: canvas, animated: false) {} }
+        panel.orderFront(nil)
+        XCTAssertTrue(panel.isVisible)
+        var hidden = false
+        presentation.close(panel: panel, canvas: canvas, animated: false) { hidden = true }
+        XCTAssertTrue(hidden)
+        XCTAssertFalse(panel.isVisible)
+        presentation.show(panel: panel, canvas: canvas) {}
+        panel.orderFront(nil)
+        for _ in 0..<100 where canvas.pose != .identity {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(presentation.isClosing)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertEqual(panel.alphaValue, 1)
+        XCTAssertEqual(canvas.pose, .identity)
+    }
+
     func testFloatingBodySharesAnchorThroughoutMorph() {
         XCTAssertEqual(SnapCatTokens.PopoverSize.arrowHeight, 0)
         XCTAssertEqual(SnapCatTokens.PopoverSize.menuBarGap, 7)

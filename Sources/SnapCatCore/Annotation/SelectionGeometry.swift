@@ -205,6 +205,53 @@ public enum SelectionGeometry {
         return clampedRect(raw, to: bounds)
     }
 
+    public static func handleAnchors(_ rect: CGRect) -> [(SelectionHandle, CGPoint)] {
+        [
+            (.topLeft, CGPoint(x: rect.minX, y: rect.minY)), (.top, CGPoint(x: rect.midX, y: rect.minY)),
+            (.topRight, CGPoint(x: rect.maxX, y: rect.minY)), (.right, CGPoint(x: rect.maxX, y: rect.midY)),
+            (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)), (.bottom, CGPoint(x: rect.midX, y: rect.maxY)),
+            (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)), (.left, CGPoint(x: rect.minX, y: rect.midY))
+        ]
+    }
+
+    public static func visibleHandleAnchors(
+        for rect: CGRect, in displayBounds: CGRect?, handleHalfSize: CGFloat = 3.5
+    ) -> [(SelectionHandle, CGPoint)] {
+        guard let bounds = displayBounds else { return handleAnchors(rect) }
+        let inset = bounds.insetBy(dx: min(handleHalfSize, bounds.width / 2),
+                                   dy: min(handleHalfSize, bounds.height / 2))
+        return handleAnchors(rect).map { handle, center in
+            (handle, CGPoint(x: min(max(center.x, inset.minX), inset.maxX),
+                             y: min(max(center.y, inset.minY), inset.maxY)))
+        }
+    }
+
+    public static func hitTestHandle(
+        _ point: CGPoint, in rect: CGRect, compactInterior: Bool = false, displayBounds: CGRect? = nil
+    ) -> SelectionHandle? {
+        // Keep the exterior easy to grab, while preserving a drag lane inside thin crops.
+        let shortSide = min(rect.width, rect.height)
+        let compact = compactInterior && shortSide < 44 && rect.contains(point)
+        let radius: CGFloat = compact ? min(9, max(4, shortSide * 0.22)) : 9
+        let band: CGFloat = compact ? min(4, max(2.5, shortSide * 0.12)) : 4
+        func distance(_ p: CGPoint) -> CGFloat { hypot(p.x - point.x, p.y - point.y) }
+        let anchors = visibleHandleAnchors(for: rect, in: displayBounds)
+        if let nearest = anchors.min(by: { distance($0.1) < distance($1.1) }),
+           distance(nearest.1) <= radius || (displayBounds != nil && abs(nearest.1.x - point.x) <= 3.5
+                                           && abs(nearest.1.y - point.y) <= 3.5) {
+            return nearest.0
+        }
+        if (rect.minX...rect.maxX).contains(point.x) {
+            if abs(point.y - rect.minY) <= band { return .top }
+            if abs(point.y - rect.maxY) <= band { return .bottom }
+        }
+        if (rect.minY...rect.maxY).contains(point.y) {
+            if abs(point.x - rect.minX) <= band { return .left }
+            if abs(point.x - rect.maxX) <= band { return .right }
+        }
+        return nil
+    }
+
     /// Resizes a display-local (top-left origin) rect by dragging one of the 8 selection handles.
     /// Opposite edges remain strictly anchored even when dragging past the minimum size or bounds.
     public static func resizedRect(
@@ -303,6 +350,99 @@ public enum SelectionGeometry {
                 return candidate.frame.contains(globalPoint)
             }
             .min(by: { $0.zIndex < $1.zIndex })
+    }
+
+    // MARK: - Screenshot Overlay Placement
+
+    public static func magnifierOrigin(
+        for point: CGPoint, loupeSize: CGSize, displaySize: CGSize,
+        obstacles: [CGRect], margin: CGFloat = 10, cursorGap: CGFloat = 20
+    ) -> CGPoint {
+        let w = loupeSize.width, h = loupeSize.height
+        let maxX = max(margin, displaySize.width - w - margin)
+        let right = point.x + cursorGap
+        let x = min(maxX, max(margin, right <= maxX ? right : point.x - cursorGap - w))
+
+        let maxY = max(margin, displaySize.height - h - margin)
+        // Clear the menu bar and its readout (38 + 10 + 26), joining the usual offset at y = 216.
+        let topClearance: CGFloat = 78
+        let rawIdeal = max(topClearance, point.y - 138)
+        let minY = point.y < 48 ? min(maxY, max(margin, 44, point.y + 12)) : margin
+        let ideal = min(max(minY, rawIdeal), maxY)
+        let candidates = [ideal, minY, maxY] + obstacles.flatMap { [$0.minY - 10 - h, $0.maxY + 10] }
+        let y = candidates.filter { y in
+            let frame = CGRect(x: x, y: y, width: w, height: h).insetBy(dx: -8, dy: -8)
+            return y >= minY && y <= maxY && !obstacles.contains { $0.intersects(frame) }
+        }.min { abs($0 - ideal) < abs($1 - ideal) } ?? ideal
+        return CGPoint(x: x, y: y)
+    }
+
+    public static func readoutBadgeFrame(
+        for rect: CGRect, badgeSize: CGSize, displayBounds: CGRect,
+        obstacles: [CGRect], margin: CGFloat = 10, gap: CGFloat = 10
+    ) -> CGRect {
+        let width = badgeSize.width
+        let above = rect.minY - badgeSize.height - gap - 1
+        let below = rect.maxY + gap
+        let fitsAbove = above >= displayBounds.minY
+        let nearTop = !fitsAbove && (rect.height >= 96 || below + badgeSize.height > displayBounds.maxY)
+        let top = max(displayBounds.minY + margin, rect.minY + margin)
+        let y = fitsAbove ? above : nearTop ? top : below
+        func frame(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+            let clamped = max(displayBounds.minX, min(x, displayBounds.maxX - width))
+            return CGRect(origin: CGPoint(x: clamped, y: y), size: badgeSize)
+        }
+        func available(_ candidate: CGRect) -> Bool {
+            displayBounds.contains(candidate) && !obstacles.contains { $0.intersects(candidate) }
+        }
+
+        let preferred = frame(rect.minX + (nearTop ? margin : 0), y)
+        if nearTop && (rect.width < width + 2 * margin || !available(preferred)) {
+            // Keep narrow crops visible. Don't clamp a side candidate back across the crop.
+            for x in [rect.maxX + gap, rect.minX - gap - width] {
+                let side = CGRect(origin: CGPoint(x: x, y: top), size: badgeSize)
+                if available(side) { return side }
+            }
+        }
+        if available(preferred) { return preferred }
+
+        if !nearTop {
+            let aligned = [rect.minX, rect.maxX - width]
+            var candidates = aligned.map { frame($0, y) }
+            for obstacle in obstacles {
+                candidates.append(frame(obstacle.minX - 8 - width, y))
+                candidates.append(frame(obstacle.maxX + 8, y))
+                let offset = fitsAbove ? obstacle.minY - 8 - badgeSize.height : obstacle.maxY + 8
+                guard fitsAbove ? offset < y : offset > y else { continue }
+                candidates += aligned.map { frame($0, offset) }
+                if rect.width < width {
+                    candidates.append(frame(rect.midX - width / 2, offset))
+                }
+            }
+            func distance(_ candidate: CGRect) -> CGFloat {
+                // Measure between the facing edge midpoints so badge height does not bias placement.
+                let dy = fitsAbove ? rect.minY - candidate.maxY : candidate.minY - rect.maxY
+                return hypot(candidate.midX - rect.midX, dy)
+            }
+            if let outside = candidates.filter({ available($0) && !$0.intersects(rect) })
+                .min(by: { distance($0) < distance($1) }) { return outside }
+        }
+
+        // A free slot can be bounded horizontally and vertically by different obstacles.
+        // Try padded edges first, then exact edges so even a badge-sized gap is usable.
+        let anchor = movedRect(preferred, delta: .zero, bounds: displayBounds)
+        for padding: CGFloat in [8, 0] {
+            let xs = [anchor.minX, displayBounds.minX, displayBounds.maxX - width]
+                + obstacles.flatMap { [$0.minX - padding - width, $0.maxX + padding] }
+            let ys = [anchor.minY, displayBounds.minY, displayBounds.maxY - badgeSize.height]
+                + obstacles.flatMap { [$0.minY - padding - badgeSize.height, $0.maxY + padding] }
+            let slots = ys.flatMap { y in xs.map { frame($0, y) } }
+            func offset(_ slot: CGRect) -> CGFloat {
+                hypot(slot.minX - anchor.minX, slot.minY - anchor.minY)
+            }
+            if let nearest = slots.filter(available).min(by: { offset($0) < offset($1) }) { return nearest }
+        }
+        return anchor
     }
 
     // MARK: - Optical Magnifier Sampling (1:1 Frozen Pixels)

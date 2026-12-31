@@ -88,10 +88,10 @@ public struct ScreenSnapshotService: Sendable {
         return snapshots
     }
 
-    /// Discovers normal-layer (`layer == 0`), visible (`alpha > 0`, size ≥ 32×32 pt) windows
-    /// in front-to-back Z-order, converted to global AppKit coordinates (primary bottom-left origin).
+    /// Returns visible windows in front-to-back order, optionally including menu bars for screenshots.
     public func discoverVisibleWindows(
-        excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier
+        excludingPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        includeMenuBar: Bool = false
     ) -> [WindowCandidate] {
         guard let infoList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -100,15 +100,22 @@ public struct ScreenSnapshotService: Sendable {
             return []
         }
 
-        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        return Self.parseWindowCandidates(
+            from: infoList, primaryDisplayHeight: CGDisplayBounds(CGMainDisplayID()).height,
+            excludingPID: excludingPID, includeMenuBar: includeMenuBar
+        )
+    }
+
+    static func parseWindowCandidates(
+        from infoList: [[String: Any]], primaryDisplayHeight: CGFloat, excludingPID: pid_t, includeMenuBar: Bool
+    ) -> [WindowCandidate] {
         var candidates: [WindowCandidate] = []
         candidates.reserveCapacity(infoList.count)
 
-        var zIndex = 0
+        let menuLayer = Int(CGWindowLevelForKey(.mainMenuWindow))
         for info in infoList {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else {
-                continue
-            }
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0 || (includeMenuBar && layer == menuLayer) else { continue }
             guard let ownerPIDNumber = info[kCGWindowOwnerPID as String] as? NSNumber else {
                 continue
             }
@@ -124,11 +131,11 @@ public struct ScreenSnapshotService: Sendable {
                 continue
             }
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let cgBounds = CGRect(dictionaryRepresentation: boundsDict),
-                  cgBounds.width >= 32,
-                  cgBounds.height >= 32
-            else {
-                continue
+                  let cgBounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+            if layer == menuLayer {
+                guard cgBounds.width >= 100, (16...64).contains(cgBounds.height) else { continue }
+            } else {
+                guard cgBounds.width >= 32, cgBounds.height >= 32 else { continue }
             }
             guard let windowNumber = info[kCGWindowNumber as String] as? NSNumber else {
                 continue
@@ -136,7 +143,7 @@ public struct ScreenSnapshotService: Sendable {
 
             let appKitFrame = SelectionGeometry.appKitRect(
                 fromCGGlobalRect: cgBounds,
-                primaryDisplayHeight: primaryHeight
+                primaryDisplayHeight: primaryDisplayHeight
             )
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
             let title = (info[kCGWindowName as String] as? String) ?? ""
@@ -148,10 +155,9 @@ public struct ScreenSnapshotService: Sendable {
                     ownerName: ownerName,
                     title: title,
                     frame: appKitFrame,
-                    zIndex: zIndex
+                    zIndex: candidates.count
                 )
             )
-            zIndex += 1
         }
 
         return candidates

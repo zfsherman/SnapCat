@@ -14,6 +14,12 @@ public final class CaptureOverlayWindowController: ScreenshotFlowControlling {
 
     public var isActive: Bool { completion != nil }
 
+    static func activeDisplayIndex(at mouse: CGPoint, frames: [CGRect]) -> Int? {
+        frames.firstIndex { $0.contains(mouse) } ?? frames.firstIndex {
+            ($0.minX...$0.maxX).contains(mouse.x) && ($0.minY...$0.maxY).contains(mouse.y)
+        }
+    }
+
     public func present(
         snapshots: [DisplaySnapshot],
         windows: [WindowCandidate],
@@ -34,7 +40,7 @@ public final class CaptureOverlayWindowController: ScreenshotFlowControlling {
             return CapturePanel(canvas: canvas)
         }
         let mouse = NSEvent.mouseLocation
-        let active = panels.first { $0.frame.contains(mouse) } ?? panels[0]
+        let active = panels[Self.activeDisplayIndex(at: mouse, frames: panels.map(\.frame)) ?? 0]
         active.canvas?.track(globalPoint: mouse)
         NSApp.activate(ignoringOtherApps: true)
         for panel in panels {

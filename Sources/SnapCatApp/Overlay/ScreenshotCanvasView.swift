@@ -244,12 +244,19 @@ final class ScreenshotCanvasView: NSView {
     }
 
     private func snapped(at p: CGPoint) -> CGRect? {
-        let global = SelectionGeometry.appKitGlobalPoint(fromDisplayLocalPoint: p, displayFrame: snapshot.frame)
+        let global = Self.snapPoint(p, displayFrame: snapshot.frame)
         guard let window = SelectionGeometry.topmostWindow(
             at: global, in: candidates, excludingPID: ProcessInfo.processInfo.processIdentifier
         ) else { return nil }
         let rect = SelectionGeometry.displayLocalRect(fromAppKitGlobalRect: window.frame, displayFrame: snapshot.frame)
         return aligned(SelectionGeometry.clampedRect(rect, to: bounds))
+    }
+
+    static func snapPoint(_ p: CGPoint, displayFrame: CGRect) -> CGPoint {
+        var global = SelectionGeometry.appKitGlobalPoint(fromDisplayLocalPoint: p, displayFrame: displayFrame)
+        // The local top edge maps to the excluded maxY of an AppKit CGRect.
+        if p.y == 0 { global.y = displayFrame.maxY.nextDown }
+        return global
     }
 
     func track(globalPoint: CGPoint) {
@@ -307,6 +314,21 @@ final class ScreenshotCanvasView: NSView {
         return nearest.0
     }
 
+    enum CropHit: Equatable {
+        case move
+        case resize(SelectionHandle)
+    }
+
+    static func cropHit(
+        at point: CGPoint, in selection: CGRect, flags: NSEvent.ModifierFlags, displayBounds: CGRect? = nil
+    ) -> CropHit? {
+        if flags.contains(.option), selection.contains(point) { return .move }
+        if let handle = SelectionHandle.hitTest(
+            point, in: selection, compactInterior: true, displayBounds: displayBounds
+        ) { return .resize(handle) }
+        return nil
+    }
+
     /// Hover and mouse-down use the same priority. Only the outline of a selected
     /// frame is draggable, leaving hollow interiors available for drawing and picking.
     private func target(at p: CGPoint, flags: NSEvent.ModifierFlags) -> Target {
@@ -314,9 +336,12 @@ final class ScreenshotCanvasView: NSView {
         if let item = selectedAnnotation, let edit = selectedHandle(at: p, in: selection) {
             return .annotation(item, edit)
         }
-        if let handle = SelectionHandle.hitTest(p, in: selection) { return .crop(handle) }
+        switch Self.cropHit(at: p, in: selection, flags: flags, displayBounds: bounds) {
+        case .move: return .crop(nil)
+        case .resize(let handle): return .crop(handle)
+        case nil: break
+        }
         guard selection.contains(p) else { return .outside }
-        if flags.contains(.option) { return .crop(nil) }
         if let tool = toolbar.tool, tool.isRedaction { return .draw(tool) }
         if let item = selectedAnnotation {
             if AnnotationGeometry.contains(p, in: item) { return .annotation(item, .move) }
@@ -370,6 +395,7 @@ final class ScreenshotCanvasView: NSView {
             }
         }
         if magnify {
+            // The live size label moves with the drag and would flip the loupe at drag onset.
             loupe.follow(p, in: snapshot, avoiding: obstacles)
         } else {
             loupe.isHidden = true
@@ -579,7 +605,9 @@ final class ScreenshotCanvasView: NSView {
                 refreshDocument()
             }
             needsDisplay = true
-        case .adjust: break
+        case .adjust:
+            // The toolbar may change docking edges on release, moving the readout.
+            needsDisplay = true
         case .edit(_, let original, _):
             if let draft = activeDraftItem {
                 activeDraftItem = nil
@@ -687,13 +715,20 @@ final class ScreenshotCanvasView: NSView {
         edge.lineWidth = pixel
         edge.stroke()
         NSColor.white.setFill()
-        for (_, center) in SelectionHandle.anchors(rect) {
+        for (_, center) in SelectionGeometry.visibleHandleAnchors(for: rect, in: bounds) {
             let box = CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7)
             let anchor = NSBezierPath(roundedRect: box, xRadius: 2, yRadius: 2)
             anchor.fill()
             anchor.lineWidth = 1
             anchor.stroke()
         }
+        let (label, badge) = readout(for: rect)
+        SnapCatTokens.readoutSurfaceNS.setFill()
+        NSBezierPath(roundedRect: badge, xRadius: 6, yRadius: 6).fill()
+        label.draw(at: CGPoint(x: badge.minX + 9, y: badge.midY - label.size().height / 2))
+    }
+
+    private func readout(for rect: CGRect) -> (label: NSAttributedString, frame: CGRect) {
         let pixels = pixelRect(rect)
         let label = NSAttributedString(
             string: "\(Int(pixels.width)) × \(Int(pixels.height))",
@@ -701,12 +736,11 @@ final class ScreenshotCanvasView: NSView {
                          .foregroundColor: NSColor.white]
         )
         let width = ceil(label.size().width) + 18
-        let x = min(bounds.maxX - width, rect.minX + (rect.minY < 37 ? 10 : 0))
-        let y = rect.minY >= 37 ? rect.minY - 37 : rect.minY + 10
-        let badge = CGRect(x: x, y: y, width: width, height: 26)
-        SnapCatTokens.readoutSurfaceNS.setFill()
-        NSBezierPath(roundedRect: badge, xRadius: 6, yRadius: 6).fill()
-        label.draw(at: CGPoint(x: x + 9, y: badge.midY - label.size().height / 2))
+        let badge = SelectionGeometry.readoutBadgeFrame(
+            for: rect, badgeSize: CGSize(width: width, height: 26), displayBounds: bounds,
+            obstacles: toolbar.isHidden ? [] : toolbar.obstacles
+        )
+        return (label, badge)
     }
 
     private func drawDraft(_ item: AnnotationItem, in rect: CGRect, context: CGContext) throws {
@@ -1000,27 +1034,12 @@ extension SelectionHandle {
     }
 
     static func anchors(_ rect: CGRect) -> [(SelectionHandle, CGPoint)] {
-        [
-            (.topLeft, CGPoint(x: rect.minX, y: rect.minY)), (.top, CGPoint(x: rect.midX, y: rect.minY)),
-            (.topRight, CGPoint(x: rect.maxX, y: rect.minY)), (.right, CGPoint(x: rect.maxX, y: rect.midY)),
-            (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)), (.bottom, CGPoint(x: rect.midX, y: rect.maxY)),
-            (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)), (.left, CGPoint(x: rect.minX, y: rect.midY))
-        ]
+        SelectionGeometry.handleAnchors(rect)
     }
 
-    static func hitTest(_ point: CGPoint, in rect: CGRect) -> SelectionHandle? {
-        func distance(_ p: CGPoint) -> CGFloat { hypot(p.x - point.x, p.y - point.y) }
-        if let nearest = anchors(rect).min(by: { distance($0.1) < distance($1.1) }), distance(nearest.1) <= 9 {
-            return nearest.0
-        }
-        if (rect.minX...rect.maxX).contains(point.x) {
-            if abs(point.y - rect.minY) <= 4 { return .top }
-            if abs(point.y - rect.maxY) <= 4 { return .bottom }
-        }
-        if (rect.minY...rect.maxY).contains(point.y) {
-            if abs(point.x - rect.minX) <= 4 { return .left }
-            if abs(point.x - rect.maxX) <= 4 { return .right }
-        }
-        return nil
+    static func hitTest(
+        _ point: CGPoint, in rect: CGRect, compactInterior: Bool = false, displayBounds: CGRect? = nil
+    ) -> SelectionHandle? {
+        SelectionGeometry.hitTestHandle(point, in: rect, compactInterior: compactInterior, displayBounds: displayBounds)
     }
 }

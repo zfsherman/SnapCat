@@ -314,7 +314,7 @@ public final class AppCoordinator: SnapCatAppActions {
             return
         }
 
-        statusBarController?.closePopover()
+        statusBarController?.closePopover(animated: false)
         isPreparingScreenshot = true
         syncUpdateCaptureGuard()
 
@@ -326,7 +326,7 @@ public final class AppCoordinator: SnapCatAppActions {
             defer { self.syncUpdateCaptureGuard() }
             do {
                 let snapshots = try await service.captureAllDisplays()
-                let windows = service.discoverVisibleWindows()
+                let windows = service.discoverVisibleWindows(includeMenuBar: true)
                 self.isPreparingScreenshot = false
                 guard !self.isRecordingBusy else { return }
                 self.screenshotController.present(
